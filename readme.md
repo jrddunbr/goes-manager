@@ -25,12 +25,16 @@ The system consists of several Python modules:
 
 For the single-Raspberry-Pi object platform, see the
 [deployment guide](docs/software/object-platform/deployment.md). It includes
-SSD-backed storage, verified import of an existing SatDump data tree, and a
+SSD-backed storage, resumable import of an existing SatDump data tree, and a
 rootless Podman boot service. Start with a read-only plan:
 
 ```bash
 python3 scripts/deploy_object_platform.py --source /mnt/ssd/satellite_raw --data-dir /mnt/ssd/goes-platform --plan
 ```
+
+After deployment, open the object-backed [GOES Archive](http://127.0.0.1:18090/)
+on the deployment host to browse, preview, and download stored products. The
+[EMWIN dashboard](http://127.0.0.1:18094/) shows the station map and recent imagery.
 
 ## Getting Started
 

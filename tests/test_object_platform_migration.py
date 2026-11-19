@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import pytest
 from object_platform_common import runtime
 from object_platform_common.config import load_config
 from object_platform_common.couchdb import CouchDBClient
-from object_platform_common.storage import RustFSClient
+from object_platform_common.storage import ObjectVerificationError, RustFSClient
 from object_platform_migration import __main__ as migration
 
 
@@ -25,16 +26,36 @@ def platform(tmp_path, monkeypatch):
     published = []
 
     class Couch:
-        def __init__(self, url, database='catalog'):
+        def __init__(self, url, database='catalog', *, session=None):
             self.docs = databases[database]
         def get_document(self, key):
             return deepcopy(self.docs.get(key))
+        def get_documents(self, ids):
+            return {doc_id: deepcopy(self.docs.get(doc_id)) for doc_id in ids}
+        def write_documents(self, docs):
+            for doc in docs:
+                self.upsert_document(doc["_id"], doc)
+            return [{"id": doc["_id"], "ok": True} for doc in docs]
+        def patch_documents(self, patches, *, default_type):
+            for doc_id, patch in patches.items():
+                document = self.docs.setdefault(doc_id, {"_id": doc_id, "type": default_type})
+                document.update(deepcopy(patch))
         def upsert_document(self, key, doc):
             self.docs[key] = deepcopy(doc)
         def create_document(self, key, doc):
-            self.docs.setdefault(key, deepcopy(doc))
-        def iter_documents(self):
-            yield from deepcopy(list(self.docs.values()))
+            if key in self.docs:
+                return False
+            self.docs[key] = deepcopy(doc)
+            return True
+        def update_document(self, key, edit):
+            if (updated := edit(self.get_document(key))) is None:
+                return False
+            self.docs[key] = deepcopy(updated)
+            return True
+        def iter_documents(self, page_size=500, *, start_after=None, max_documents=None):
+            docs = sorted(deepcopy(list(self.docs.values())), key=lambda d: d["_id"])
+            docs = [doc for doc in docs if not start_after or doc["_id"] > start_after]
+            yield from docs if max_documents is None else docs[:max_documents]
         def delete_document(self, key):
             self.docs.pop(key, None)
 
@@ -43,27 +64,43 @@ def platform(tmp_path, monkeypatch):
         deletes = 0
         def __init__(self, *args):
             pass
+        def ensure_bucket(self, bucket):
+            pass
+        def put_small_object(self, bucket, key, payload, checksum):
+            Store.uploads += 1
+            objects[bucket, key] = payload
+            return {"bucket": bucket, "key": key, "size": len(payload), "sha256": checksum}
         def put_object(self, bucket, key, path, checksum=None):
             Store.uploads += 1
             objects[bucket, key] = path.read_bytes()
             return {'bucket': bucket, 'key': key, 'size': path.stat().st_size}
         def object_exists(self, bucket, key):
             return (bucket, key) in objects
+        def head_object_or_none(self, bucket, key):
+            return self.head_object(bucket, key) if self.object_exists(bucket, key) else None
         def iter_objects(self, bucket):
             for (object_bucket, key), value in list(objects.items()):
                 if object_bucket == bucket:
                     yield {"Key": key, "Size": len(value), "LastModified": datetime.now(timezone.utc)}
+        def list_object_page(self, bucket, start_after, limit):
+            items = sorted(self.iter_objects(bucket), key=lambda item: item["Key"])
+            items = [item for item in items if item["Key"] > start_after]
+            return items[:limit], len(items) > limit
         def head_object(self, bucket, key):
             return {"ContentLength": len(objects[bucket, key]), "Metadata": {}}
         def get_object_bytes(self, bucket, key):
             return objects[bucket, key]
-        def verify_object(self, bucket, key, checksum, size):
+        def open_object(self, bucket, key):
             value = objects[bucket, key]
-            assert len(value) == size
-            assert hashlib.sha256(value).hexdigest() == checksum
-        def delete_object(self, bucket, key):
+            return {"Body": BytesIO(value), "ContentLength": len(value)}
+        def verify_object(self, bucket, key, checksum, size):
+            value = objects.get((bucket, key))
+            if value is None or len(value) != size or hashlib.sha256(value).hexdigest() != checksum:
+                raise ObjectVerificationError(f"Missing or invalid object: {key}")
+        def delete_object(self, bucket, key, *, etag=None):
             Store.deletes += 1
             objects.pop((bucket, key), None)
+            return True
 
     class Queue:
         fail = False
@@ -76,25 +113,28 @@ def platform(tmp_path, monkeypatch):
         def close(self):
             pass
 
+    monkeypatch.setattr(runtime, 'CouchDBClient', Couch)
     for module in [runtime, migration]:
-        monkeypatch.setattr(module, 'CouchDBClient', Couch)
         monkeypatch.setattr(module, 'RustFSClient', Store)
     monkeypatch.setattr(runtime, 'RabbitQueueClient', Queue)
     monkeypatch.setattr(migration.time, 'sleep', lambda seconds: None)
     return config, databases, objects, published, Store, Queue
 
 
-def test_import_recurses_verifies_and_resumes_without_reupload(platform, tmp_path):
+def test_import_recurses_and_resumes_without_reupload(platform, tmp_path, monkeypatch):
     config, db, objects, jobs, store, _ = platform
     (config.input_root / 'nested').mkdir()
     (config.input_root / 'nested' / 'image.bin').write_bytes(b'raw\x00data')
     (config.input_root / 'empty').touch()
     report = tmp_path / 'reports' / 'latest.json'
+    def unexpected_readback(*args):
+        pytest.fail('archive import should not read stored bytes')
+    monkeypatch.setattr(store, 'verify_object', unexpected_readback)
     first = migration.migrate(config, report)
-    assert (first['files'], first['verified'], first['failed']) == (2, 2, 0)
+    assert (first['files'], first['imported'], first['failed']) == (2, 2, 0)
     assert not jobs  # Synchronous import does not build a second queue backlog.
     assert store.uploads == 2
-    assert migration.migrate(config, report)['verified'] == 2
+    assert migration.migrate(config, report)['reused'] == 2
     assert store.uploads == 2
     assert json.loads(report.read_text())['failed'] == 0
     assert (config.input_root / 'nested' / 'image.bin').read_bytes() == b'raw\x00data'
@@ -134,16 +174,17 @@ def test_reconcile_requeues_projection_after_decode_commit(platform):
     assert [name for name, _ in jobs] == ['materialize-jobs']
 
 
-def test_corrupt_object_fails_import_with_error_report(platform, tmp_path, monkeypatch):
+def test_failed_upload_has_no_completion_checksum(platform, tmp_path, monkeypatch):
     config, db, objects, jobs, store, _ = platform
     (config.input_root / 'image').write_bytes(b'valid')
-    def corrupt(*args):
-        raise RuntimeError('checksum mismatch')
-    monkeypatch.setattr(store, 'verify_object', corrupt)
+    def fail(*args):
+        raise RuntimeError('upload failed')
+    monkeypatch.setattr(store, 'put_small_object', fail)
     report = tmp_path / 'report.json'
     result = migration.migrate(config, report)
-    assert result['failed'] == 1 and result['verified'] == 0
-    assert 'checksum mismatch' in report.with_suffix('.errors.jsonl').read_text()
+    assert result['failed'] == 1 and result['imported'] == 0
+    assert 'raw:image' not in db['catalog']
+    assert 'upload failed' in report.with_suffix('.errors.jsonl').read_text()
 
 
 def test_import_rejects_links_and_source_escape(platform, tmp_path):
@@ -187,7 +228,74 @@ def test_metadata_cleanup_removes_decoded_children_of_expired_raw(platform):
     db['catalog']['raw:x'] = {'_id': 'raw:x', 'type': 'raw_product', 'retention': {'status': 'deleted', 'deleted_at': old}}
     db['catalog']['decoded:x'] = {'_id': 'decoded:x', 'type': 'decoded_product', 'raw_product_id': 'raw:x', 'updated_at': old}
     runtime.process_metadata_retention_scan(replace(config, retention_enabled=True, metadata_retention_days=7))
-    assert not db['catalog']
+    assert set(db['catalog']) == {'raw:x'}
+    assert db['catalog']['raw:x']['type'] == 'raw_product_tombstone'
+
+
+def test_raw_tombstone_prevents_reingest_of_the_same_source(platform):
+    config, db, objects, jobs, store, _ = platform
+    path = config.input_root / 'weather.bin'
+    path.write_bytes(b'expired')
+    doc_id = 'raw:weather.bin'
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    db['catalog'][doc_id] = {'_id': doc_id, 'type': 'raw_product',
+                             'fingerprint': {'sha256': hashlib.sha256(b'expired').hexdigest(), 'size': 7},
+                             'retention': {'status': 'deleted', 'deleted_at': old}}
+    config = replace(config, retention_enabled=True)
+    runtime.process_metadata_retention_scan(config)
+    runtime.process_upload_job(config, {'path': str(path)})
+    assert not objects and not jobs
+    path.write_bytes(b'replacement')
+    runtime.process_upload_job(config, {'path': str(path)})
+    assert db['catalog'][doc_id]['type'] == 'raw_product'
+    assert objects[config.source_bucket, 'weather.bin'] == b'replacement'
+    assert store.uploads == 1
+
+
+def test_retention_keeps_replaced_object_when_etag_changed(platform, monkeypatch):
+    config, db, objects, _, store, _ = platform
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    path = 'update.bin'
+    raw_id = f'raw:{path}'
+    db['catalog'][raw_id] = {'_id': raw_id, 'type': 'raw_product',
+                             'object_store': {'bucket': config.source_bucket, 'key': path, 'etag': 'old-etag'},
+                             'retention': {'status': 'pending_delete', 'delete_after': old, 'pending_delete_at': old}}
+    objects[config.source_bucket, path] = b'replacement'
+    calls = []
+
+    def reject(storage, bucket, key, *, etag):
+        calls.append((bucket, key, etag))
+        return False
+
+    monkeypatch.setattr(store, 'delete_object', reject)
+    assert runtime.process_retention_scan(replace(config, retention_enabled=True)) == 0
+    assert calls == [(config.source_bucket, path, 'old-etag')]
+    assert db['catalog'][raw_id]['retention']['status'] == 'pending_delete'
+    assert objects[config.source_bucket, path] == b'replacement'
+
+
+def test_reconciliation_routes_missing_derivative_and_rebuilds_it(platform):
+    from PIL import Image
+
+    config, db, objects, jobs, store, _ = platform
+    path = config.input_root / 'scene.png'
+    Image.new('RGB', (2, 3), 'red').save(path)
+    runtime.process_upload_job(config, {'path': str(path), 'dispatch': False})
+    catalog = runtime.CouchDBClient(config.couchdb_url)
+    storage = store()
+    asset_id = runtime.derivatives.run_derivative(config, 'analysis', {'raw_product_id': 'raw:scene.png'},
+                                                   catalog=catalog, storage=storage)
+    location = db['catalog'][asset_id]['object_store']
+    object_id = location['bucket'], location['key']
+    del objects[object_id]
+    assert runtime.process_reconcile_scan(config) == 1
+    repair = [job for queue, job in jobs if queue == 'analysis-jobs' and 'rebuild_asset_id' in job.payload]
+    assert len(repair) == 1
+    rebuilt = runtime.derivatives.run_derivative(config, 'analysis', repair[0].payload,
+                                                 catalog=catalog, storage=storage)
+    assert rebuilt == asset_id
+    stats = json.loads(objects[object_id])
+    assert (stats['width'], stats['height'], stats['channels']['R']['mean']) == (2, 3, 255.0)
 
 
 def test_pagination_reaches_documents_beyond_first_page(monkeypatch):
@@ -223,9 +331,15 @@ def test_verify_reads_stream_and_rejects_multipart_etag_as_checksum(monkeypatch)
         storage.verify_object('bucket', 'key', hashlib.sha256(b'wrong').hexdigest(), 7)
 
 
-def test_unimplemented_extensions_fail_explicitly():
-    with pytest.raises(NotImplementedError):
-        runtime.run_service(replace(load_config(), role='timelapse-worker'))
+@pytest.mark.parametrize("project", ["alerts", "analysis", "timelapse"])
+def test_project_entrypoints_route_to_matching_handler(monkeypatch, project):
+    config = replace(load_config(), role=f"{project}-worker")
+    monkeypatch.setattr(runtime, "start_health_server", lambda config: None)
+    calls = []
+    monkeypatch.setattr(runtime, "run_consumer", lambda config, handler: handler({"sentinel": True}))
+    monkeypatch.setattr(runtime.derivatives, "run_derivative", lambda *args: calls.append(args))
+    runtime.run_service(config)
+    assert calls == [(config, project, {"sentinel": True})]
 
 
 def test_reconcile_recovers_metadata_for_blob_without_source(platform):
@@ -262,3 +376,247 @@ def test_pagination_does_not_skip_successor_when_cursor_was_deleted(monkeypatch)
     monkeypatch.setattr(CouchDBClient, 'ensure_database', lambda self: None)
     monkeypatch.setattr(requests, 'get', lambda *args, **kwargs: Response())
     assert [d['_id'] for d in CouchDBClient('http://couchdb').iter_documents(2)] == ['a', 'b', 'c', 'd']
+
+
+def test_watcher_state_is_in_couchdb_and_requires_two_observations(platform):
+    config, db, objects, jobs, store, queue = platform
+    path = config.input_root / 'new.bin'
+    path.write_bytes(b'new')
+    with runtime.open_file_state(config) as state:
+        assert runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog')) == 0
+    assert db['catalog']['raw:new.bin']['filesystem']['phase'] == 'candidate'
+    with runtime.open_file_state(config) as state:
+        assert runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog')) == 1
+    assert db['catalog']['raw:new.bin']['filesystem']['phase'] == 'queued'
+    assert len(jobs) == 1
+
+
+def test_failed_watcher_publish_does_not_mark_file_queued(platform):
+    config, db, objects, jobs, store, queue = platform
+    path = config.input_root / 'new.bin'
+    path.write_bytes(b'new')
+    with runtime.open_file_state(config) as state:
+        runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog'))
+    queue.fail = True
+    with pytest.raises(RuntimeError), runtime.open_file_state(config) as state:
+        runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog'))
+    assert db['catalog']['raw:new.bin']['filesystem']['phase'] == 'candidate'
+
+
+def test_prefetched_checkpoint_cache_is_bounded(platform):
+    config, *_ = platform
+    with runtime.open_file_state(config) as state:
+        count = 0
+        paths = (config.input_root / f'file-{i}.bin' for i in range(10001))
+        for path in state.iter_prefetched(paths):
+            count += 1
+            assert len(state.documents) <= 250
+            assert state.get(path, config.input_root.stat()) is None
+        assert count == 10001
+
+
+def test_import_seeds_watcher_and_fast_resume(platform, tmp_path):
+    config, db, objects, jobs, store, queue = platform
+    path = config.input_root / 'archive.bin'
+    path.write_bytes(b'archive')
+    report = tmp_path / 'report.json'
+    assert migration.migrate(config, report)['imported'] == 1
+    doc = db['catalog']['raw:archive.bin']
+    assert list(doc['filesystem']) == ['namespace', 'signature']
+    assert doc['fingerprint']['sha256'] == hashlib.sha256(b'archive').hexdigest()
+    assert 'sha256' not in doc['object_store']
+    with runtime.open_file_state(config) as state:
+        assert runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog')) == 0
+    result = migration.migrate(config, report)
+    assert result['reused'] == 1 and result['imported'] == 1
+    assert store.uploads == 1 and not jobs
+
+
+def test_changed_source_invalidates_import_receipt(platform, tmp_path):
+    config, db, objects, jobs, store, _ = platform
+    path = config.input_root / 'archive.bin'
+    path.write_bytes(b'old')
+    report = tmp_path / 'report.json'
+    migration.migrate(config, report)
+    path.write_bytes(b'changed source')
+    result = migration.migrate(config, report)
+    assert result['reused'] == 0 and result['imported'] == 1
+    assert objects[config.source_bucket, 'archive.bin'] == b'changed source'
+
+
+def test_reconciliation_advances_durable_bounded_cursor(platform):
+    config, db, *_ = platform
+    config = replace(config, reconcile_batch_size=2)
+    for letter in 'abcde':
+        db['catalog']['raw:' + letter] = {'_id': 'raw:' + letter, 'type': 'raw_product'}
+    runtime.process_reconcile_scan(config)
+    checkpoint = next(doc for doc in db['control'].values() if doc.get('type') == 'controller_checkpoint')
+    assert checkpoint['catalog'] == 'raw:b'
+    runtime.process_reconcile_scan(config)
+    checkpoint = next(doc for doc in db['control'].values() if doc.get('type') == 'controller_checkpoint')
+    assert checkpoint['catalog'] == 'raw:d'
+    runtime.process_reconcile_scan(config)
+    checkpoint = next(doc for doc in db['control'].values() if doc.get('type') == 'controller_checkpoint')
+    assert checkpoint['catalog'] == ''
+
+
+def test_bulk_checkpoint_patch_retries_conflicts_without_losing_object_metadata(monkeypatch):
+    import requests
+    client = CouchDBClient('http://couchdb')
+    reads = [
+        {'raw:x': {'_id': 'raw:x', '_rev': '1-old', 'type': 'ingest_candidate'}},
+        {'raw:x': {'_id': 'raw:x', '_rev': '2-new', 'type': 'raw_product', 'object_store': {'key': 'x'}}},
+    ]
+    monkeypatch.setattr(client, 'get_documents', lambda ids: reads.pop(0))
+    writes = []
+    class Response:
+        def raise_for_status(self): pass
+        def json(self):
+            return [{'id': 'raw:x', 'error': 'conflict'}] if len(writes) == 1 else [{'id': 'raw:x', 'ok': True, 'rev': '3-ok'}]
+    def post(url, json, timeout):
+        writes.append(json['docs'])
+        return Response()
+    monkeypatch.setattr(requests, 'post', post)
+    monkeypatch.setattr(client, 'ensure_database', lambda: None)
+    client.patch_documents({'raw:x': {'filesystem': {'phase': 'queued'}}}, default_type='ingest_candidate')
+    assert writes[1][0]['object_store'] == {'key': 'x'}
+    assert writes[1][0]['type'] == 'raw_product'
+
+
+def test_bulk_checkpoint_partial_failure_is_not_acknowledged(monkeypatch):
+    import requests
+    client = CouchDBClient('http://couchdb')
+    monkeypatch.setattr(client, 'get_documents', lambda ids: {doc_id: None for doc_id in ids})
+    class Response:
+        def raise_for_status(self): pass
+        def json(self): return [{'id': 'raw:x', 'ok': True}]
+    monkeypatch.setattr(requests, 'post', lambda *args, **kwargs: Response())
+    monkeypatch.setattr(client, 'ensure_database', lambda: None)
+    with pytest.raises(RuntimeError, match='Incomplete'):
+        client.patch_documents({'raw:x': {}, 'raw:y': {}}, default_type='ingest_candidate')
+
+
+def test_import_defers_historical_emwin_and_reuses_legacy_receipts(platform, tmp_path):
+    from object_platform_testdata_seeder.__main__ import SAMPLES
+
+    config, db, objects, jobs, store, _ = platform
+    name, content = next(iter(SAMPLES.items()))
+    (config.input_root / name).write_text(content)
+    report = tmp_path / 'report.json'
+    assert migration.migrate(config, report)['imported'] == 1
+    doc = db['catalog'][f'raw:{name}']
+    assert doc['decode']['status'] == 'deferred'
+    assert not jobs and not db['projections']
+    doc['filesystem'].update(phase='blob_verified', updated=0)
+    assert migration.migrate(config, report)['reused'] == 1
+    assert store.uploads == 1
+
+
+def test_periodic_reconcile_detects_corruption_outside_migration(platform, tmp_path):
+    config, db, objects, jobs, store, _ = platform
+    (config.input_root / 'archive.bin').write_bytes(b'original')
+    report = tmp_path / 'report.json'
+    migration.migrate(config, report)
+    objects[config.source_bucket, 'archive.bin'] = b'corrupt!'
+
+    result = migration.migrate(config, report)
+    assert (result['reused'], result['failed']) == (1, 0)
+    runtime.process_reconcile_scan(config)
+    health = db['operations'][runtime.RECONCILE_ID]
+    assert health['integrity_checked'] == health['integrity_failures'] == 1
+    assert health['last_integrity_failure']['id'] == 'raw:archive.bin'
+    assert objects[config.source_bucket, 'archive.bin'] == b'corrupt!'
+    assert store.uploads == 1
+
+
+def test_missing_checksum_reuploads_unless_retention_protects_record(platform, tmp_path):
+    config, db, _, _, store, _ = platform
+    (config.input_root / 'archive').write_bytes(b'original')
+    report = tmp_path / 'report.json'
+    migration.migrate(config, report)
+    db['catalog']['raw:archive']['fingerprint'].pop('sha256')
+    assert migration.migrate(config, report)['reused'] == 0
+    assert store.uploads == 2
+    doc = db['catalog']['raw:archive']
+    doc['retention']['status'] = 'pending_delete'
+    doc['fingerprint'].pop('sha256')
+    assert migration.migrate(config, report)['skipped_retention'] == 1
+    assert store.uploads == 2
+
+
+def test_interrupted_import_commits_completed_upload_without_starting_next(platform, tmp_path, monkeypatch):
+    from threading import Event
+
+    config, db, _, _, store, _ = platform
+    for name in ('one', 'two', 'three'):
+        (config.input_root / name).write_bytes(b'original')
+    report = tmp_path / 'report.json'
+    stopped = Event()
+    upload = store.put_small_object
+
+    def stop_after_upload(*args):
+        result = upload(*args)
+        stopped.set()
+        return result
+
+    monkeypatch.setattr(store, 'put_small_object', stop_after_upload)
+    result = migration.migrate(config, report, workers=1, stopping=stopped.is_set)
+    assert result['interrupted'] and not result['complete']
+    assert result['imported'] == store.uploads == len(db['catalog']) == 1
+    assert next(iter(db['catalog'].values()))['fingerprint']['sha256']
+    assert json.loads(report.read_text())['interrupted']
+
+
+def test_upload_queue_keeps_working_behind_a_slow_upload(platform, tmp_path, monkeypatch):
+    from threading import Event
+
+    config, _, _, _, store, _ = platform
+    paths = [config.input_root / name for name in ('slow', 'second', 'third', 'fourth')]
+    for path in paths:
+        path.write_bytes(b'product')
+    monkeypatch.setattr(migration, 'iter_source_entries', lambda _: ((path, path.stat()) for path in paths))
+    release = Event()
+    original = store.put_small_object
+
+    def upload(self, bucket, key, payload, checksum):
+        if key == 'slow' and not release.wait(2):
+            pytest.fail('the second worker did not take the fourth upload')
+        result = original(self, bucket, key, payload, checksum)
+        if key == 'fourth':
+            release.set()
+        return result
+
+    monkeypatch.setattr(store, 'put_small_object', upload)
+    result = migration.migrate(config, tmp_path / 'report.json', workers=2)
+    assert result['imported'] == 4 and result['failed'] == 0
+
+
+@pytest.mark.parametrize("failed", [0, 1])
+def test_detached_migration_releases_workers_only_after_success(
+    tmp_path, monkeypatch, failed,
+):
+    from object_platform_common import migration_gate
+
+    config = replace(load_config(), archive_import_id="new-import")
+    monkeypatch.setattr(migration, "load_config", lambda: config)
+    monkeypatch.setattr(migration, "configure_logging", lambda name: None)
+    monkeypatch.setattr(migration, "migrate", lambda *args, **kwargs: {
+        "complete": True, "files": 1, "imported": 1 - failed, "failed": failed, "skipped_retention": 0,
+    })
+    docs = {"archive-import:old-import": {"status": "verified"}}
+    control = type("Control", (), {
+        "create_document": staticmethod(lambda doc_id, doc: docs.update({doc_id: doc})),
+        "get_document": staticmethod(docs.get),
+    })
+    monkeypatch.setattr(migration_gate, "CouchDBClient", lambda *args: control)
+    monkeypatch.setattr("sys.argv", ["migration", "--release-writers", "--report", str(tmp_path / "report.json")])
+    assert migration.main() == failed
+    if failed:
+        def still_waiting(_):
+            raise InterruptedError("writer is waiting")
+        monkeypatch.setattr(migration_gate.time, "sleep", still_waiting)
+        with pytest.raises(InterruptedError, match="writer is waiting"):
+            migration_gate.wait_for_archive_import(config)
+    else:
+        assert docs["archive-import:new-import"]["status"] == "verified"
+        migration_gate.wait_for_archive_import(config)

@@ -4,18 +4,24 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import logging
+import hashlib
+import json
 import os
 import threading
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import time
 
-from goes_dashboard.service import load_airport_index, parse_product
+from goes_dashboard.service import load_airport_index
+from . import derivatives
 from .config import PlatformConfig
 from .couchdb import CouchDBClient
+from .decoding import InvalidProduct, decode_fields, decoder_for
 from .health import build_health_app
+from .file_state import FileState, file_signature
+from .migration_gate import wait_for_archive_import
+from .observability import RECONCILE_ID, run_observability
 from .queue import JobEnvelope, RabbitQueueClient, queue_name_for_role
-from .storage import RustFSClient, build_source_object_key, sha256_file
+from .storage import ObjectVerificationError, RustFSClient, build_source_object_key, sha256_file
 
 logger = logging.getLogger(__name__)
 UTC = timezone.utc
@@ -70,9 +76,8 @@ def retention_for_source_family(source_family: str, created_at: datetime) -> dic
     }
 
 
-def is_decode_supported(source_family: str, key: str) -> bool:
-    suffix = Path(key).suffix.lower()
-    return source_family == "emwin-text" and suffix in {".txt", ".text"}
+def is_decode_supported(source_family: str | None, key: str) -> bool:
+    return decoder_for(source_family, key) is not None
 
 
 def source_file_matches_catalog(config: PlatformConfig, couch: CouchDBClient, path: Path, file_size: int) -> bool:
@@ -83,10 +88,9 @@ def source_file_matches_catalog(config: PlatformConfig, couch: CouchDBClient, pa
     fingerprint = existing.get("fingerprint")
     if not isinstance(fingerprint, dict) or fingerprint.get("size") != file_size:
         return False
-    return (
-        fingerprint.get("sha256") == sha256_file(path)
-        and existing.get("decode", {}).get("status") in {"decoded", "unsupported", "parse_failed"}
-        and existing.get("retention", {}).get("status") != "deleted"
+    return fingerprint.get("sha256") == sha256_file(path) and (
+        existing.get("retention", {}).get("status") == "deleted"
+        or existing.get("decode", {}).get("status") in {"decoded", "unsupported", "parse_failed", "deferred"}
     )
 
 
@@ -102,7 +106,8 @@ def start_health_server(config: PlatformConfig) -> threading.Thread:
 
 
 def build_job(job_type: str, payload: dict[str, object]) -> JobEnvelope:
-    job_id = f"{job_type}:{payload.get('path') or payload.get('raw_product_id') or payload.get('decoded_product_id') or payload.get('selector') or utc_now_iso()}"
+    target = payload.get("path") or payload.get("raw_product_id") or payload.get("decoded_product_id") or payload.get("selector")
+    job_id = f"{job_type}:{target or derivatives.identity(payload)}"
     return JobEnvelope(
         job_id=job_id,
         job_type=job_type,
@@ -127,48 +132,80 @@ def enqueue_scan_results(config: PlatformConfig) -> int:
     return count
 
 
+def iter_source_entries(root: Path):
+    """Stream regular files and cached stat metadata without following links."""
+    pending = [os.fspath(root)]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            yield Path(entry.path), entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+        except FileNotFoundError:
+            continue
+
+
 def iter_source_files(root: Path):
-    """Stream a tree without following links or buffering an entire archive."""
-    for directory, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
-        for name in names:
-            path = Path(directory) / name
-            if not path.is_symlink() and path.is_file():
-                yield path
+    for path, stat in iter_source_entries(root):
+        yield path
+
+
+def open_file_state(config: PlatformConfig, *, session=None) -> FileState:
+    root = config.input_root.stat()
+    namespace = hashlib.sha256(json.dumps([
+        str(config.input_root.resolve()), root.st_dev, root.st_ino,
+        config.rustfs_endpoint, config.source_bucket,
+    ]).encode()).hexdigest()
+    return FileState(CouchDBClient(config.couchdb_url, "catalog", session=session),
+                     CouchDBClient(config.couchdb_url, "control", session=session), config.input_root, namespace)
+
+
+def scan_ingest_once(config, state, queue, couch):
+    published = 0
+    count = 0
+    for path, stat in state.iter_prefetched(iter_source_entries(config.input_root), entries=True):
+        count += 1
+        record = state.get(path, stat)
+        if record and record[0] in {"indexed", "verified", "blob_verified"}:
+            continue
+        if record is None:
+            state.set(path, stat, "candidate")
+            continue
+        # A queued item is retried after an hour if its durable catalog is still missing.
+        if record[0] == "queued" and time.time() - record[1] < 3600:
+            continue
+        if source_file_matches_catalog(config, couch, path, stat.st_size):
+            state.set(path, stat, "indexed")
+            continue
+        queue.publish("ingest-jobs", build_job("ingest-source-file", {
+            "path": str(path), "source_family": source_family_for_path(path),
+            "first_seen_at": utc_now_iso(),
+        }))
+        # Commit a queued marker only after the broker confirms publication.
+        state.set(path, stat, "queued")
+        published += 1
+    state.flush()
+    logger.info("Ingest scan checked %s files; published %s jobs", count, published)
+    return published
 
 
 def run_ingest_watch_loop(config: PlatformConfig) -> None:
     queue = RabbitQueueClient(config.rabbitmq_url)
     queue.declare_standard_queues()
     couch = CouchDBClient(config.couchdb_url, "catalog")
-    seen: dict[str, tuple[int, int]] = {}
-    candidates: dict[str, tuple[int, int]] = {}
-    while True:
-        current = {}
-        for path in iter_source_files(config.input_root):
-            try:
-                stat = path.stat()
-                signature = (stat.st_mtime_ns, stat.st_size)
-                key = str(path)
-                current[key] = signature
-                # Require two observations before publishing a file SatDump may be writing.
-                if seen.get(key) == signature or candidates.get(key) != signature:
-                    continue
-                if not source_file_matches_catalog(config, couch, path, stat.st_size):
-                    queue.publish("ingest-jobs", build_job("ingest-source-file", {
-                        "path": key, "source_family": source_family_for_path(path),
-                        "first_seen_at": utc_now_iso(),
-                    }))
-                # Only mark seen after a confirmed publication or catalog match.
-                seen[key] = signature
-            except FileNotFoundError:
-                continue
-        seen = {key: value for key, value in seen.items() if key in current}
-        candidates = current
-        time.sleep(config.scan_interval_seconds)
+    with open_file_state(config) as state:
+        while True:
+            scan_ingest_once(config, state, queue, couch)
+            time.sleep(config.scan_interval_seconds)
 
 
-def publish_followup(config: PlatformConfig, document: dict) -> None:
+def publish_followup(config: PlatformConfig, document: dict, *, schedule_projects=True) -> None:
     """Durable document state is the outbox; reconciliation retries unfinished work."""
     decode = document.get("decode", {})
     queue = RabbitQueueClient(config.rabbitmq_url)
@@ -176,56 +213,75 @@ def publish_followup(config: PlatformConfig, document: dict) -> None:
         if decode.get("status") == "queued":
             queue.publish("decode-jobs", build_job("decode-product", {
                 "raw_product_id": document["_id"], "key": document["object_store"]["key"],
+                **({"historical": True} if not schedule_projects else {}),
             }))
         elif decode.get("status") == "decoded":
             decoded_id = decode["decoded_product_id"]
             decoded = CouchDBClient(config.couchdb_url, "catalog").get_document(decoded_id)
-            if decoded and decoded.get("projection_status") != "complete":
+            if not decoded:
+                queue.publish("decode-jobs", build_job("decode-product", {
+                    "raw_product_id": document["_id"], "source_version": derivatives.source_version(document),
+                }))
+            elif decoded.get("projection_status") != "complete":
                 queue.publish("materialize-jobs", build_job("materialize-projection", {
                     "decoded_product_id": decoded_id,
                 }))
+        if schedule_projects and document.get("dispatch_projects"):
+            dispatch_projects(config, document, queue)
     finally:
         queue.close()
 
 
-def process_upload_job(config: PlatformConfig, payload: dict[str, object]) -> None:
-    path = Path(str(payload["path"]))
-    if path.is_symlink():
-        raise ValueError("Symbolic links are not ingest sources")
-    path.resolve().relative_to(config.input_root.resolve())
-    before = path.stat()
-    rustfs = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
-    couch = CouchDBClient(config.couchdb_url, "catalog")
-    key = build_source_object_key(config.input_root, path)
-    doc_id = f"raw:{key}"
-    file_size = path.stat().st_size
-    file_sha256 = sha256_file(path)
-    existing = couch.get_document(doc_id)
-    same_content = False
-    if existing is not None:
-        fingerprint = existing.get("fingerprint")
-        same_content = isinstance(fingerprint, dict) and fingerprint.get("sha256") == file_sha256 and fingerprint.get("size") == file_size
-        if same_content:
-            object_store = existing.get("object_store", {})
-            if existing.get("retention", {}).get("status") == "deleted":
-                return
-            if not payload.get("force") and rustfs.object_exists(str(object_store.get("bucket", config.source_bucket)), key):
-                if payload.get("dispatch", True):
-                    publish_followup(config, existing)
-                return
+def dispatch_projects(config: PlatformConfig, document: dict, queue: RabbitQueueClient) -> None:
+    dispatched = set(document.get("projects_dispatched", []))
+    version = derivatives.source_version(document)
+    raw_id = document["_id"]
+    raw_payload = {"raw_product_id": raw_id, "source_version": version}
+    projects = {}
+    family = document.get("source_family")
+    if family in {"goes-imagery", "emwin-graphic"}:
+        projects["analysis"] = raw_payload
+    key = document["object_store"]["key"]
+    if family == "goes-imagery" and Path(key).stem == "abi_rgb_ABI_False_Color_map":
+        end = derivatives.timelapse_end(document).replace(minute=0, second=0, microsecond=0)
+        projects["timelapse"] = {"sequence": derivatives.image_sequence(key), "end": end.isoformat(), "automatic": True}
+    if document.get("decode", {}).get("status") == "decoded" and derivatives.alert_family(document):
+        projects["alerts"] = {**raw_payload, "notify": True}
+    pending = {project: payload for project, payload in projects.items() if project not in dispatched}
+    if not pending:
+        return
+    for project, payload in pending.items():
+        queue.publish(f"{project}-jobs", build_job(f"derive-{project}", payload))
+
+    def confirm(current):
+        if current and derivatives.source_version(current) == version:
+            completed = set(current.get("projects_dispatched", [])) | pending.keys()
+            return {**current, "projects_dispatched": sorted(completed)}
+        return None
+
+    CouchDBClient(config.couchdb_url, "catalog").update_document(raw_id, confirm)
+
+
+def build_raw_document(path, key, before, file_sha256, object_meta, source_family,
+                       *, profile=None, existing=None, first_seen_at=None, dispatch_projects=False,
+                       defer_decode=False):
+    file_size = before.st_size
+    fingerprint = (existing or {}).get("fingerprint") or {}
+    same_content = fingerprint.get("sha256") == file_sha256 and fingerprint.get("size") == file_size
     created_at = datetime.now(UTC)
-    source_family = str(payload.get("source_family") or source_family_for_path(path))
-    profile_id = str(retention_for_source_family(source_family, created_at)["profile"])
-    profile = CouchDBClient(config.couchdb_url, "control").get_document(f"retention-profile:{profile_id}")
+    doc_id = f"raw:{key}"
     retention = retention_for_source_family(source_family, created_at)
     if profile:
         days = int(profile.get("blob_policy", {}).get("retain_days", 180))
         retention["retain_until"] = (created_at + timedelta(days=days)).isoformat()
         retention["delete_after"] = (created_at + timedelta(days=days + 7)).isoformat()
-    object_meta = rustfs.put_object(config.source_bucket, key, path, checksum=file_sha256)
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise RuntimeError(f"Source changed during upload: {path}")
+    decoder = decoder_for(source_family, key)
+    if not decoder:
+        decode = {"status": "unsupported", "reason": "no decoder registered for source family"}
+    elif defer_decode:
+        decode = {"status": "deferred"}
+    else:
+        decode = {"status": "queued"}
     document = {
         "_id": doc_id,
         "type": "raw_product",
@@ -243,14 +299,11 @@ def process_upload_job(config: PlatformConfig, payload: dict[str, object]) -> No
         "object_store": object_meta,
         "ingest": {
             "status": "indexed",
-            "first_seen_at": payload.get("first_seen_at") or utc_now_iso(),
+            "first_seen_at": first_seen_at or utc_now_iso(),
             "indexed_at": utc_now_iso(),
             "uploader_version": "ingest-uploader/0.1.0",
         },
-        "decode": {
-            "status": "queued" if is_decode_supported(source_family, key) else "unsupported",
-            "reason": None if is_decode_supported(source_family, key) else "no decoder registered for source family",
-        },
+        "decode": decode,
         "retention": retention,
     }
     if existing:
@@ -259,116 +312,165 @@ def process_upload_job(config: PlatformConfig, payload: dict[str, object]) -> No
             document.update(created_at=existing.get("created_at", document["created_at"]),
                             retention=existing.get("retention", document["retention"]),
                             decode=existing.get("decode", document["decode"]))
+            for field in ("dispatch_projects", "projects_dispatched"):
+                if field in existing:
+                    document[field] = existing[field]
         else:
             for field in ("pin_reason", "legal_hold"):
                 if existing.get("retention", {}).get(field):
                     document["retention"][field] = existing["retention"][field]
-    couch.upsert_document(doc_id, document)
-    if payload.get("dispatch", True):
-        publish_followup(config, document)
+    if dispatch_projects and not same_content:
+        document["dispatch_projects"] = True
+    return document
 
 
-def process_decode_job(config: PlatformConfig, payload: dict[str, object]) -> None:
-    couch = CouchDBClient(config.couchdb_url, "catalog")
-    raw_product_id = str(payload["raw_product_id"])
-    raw_product = couch.get_document(raw_product_id)
-    if raw_product is None:
-        raise RuntimeError(f"Missing raw_product {raw_product_id}")
-    object_store = raw_product.get("object_store") or {}
-    bucket = str(object_store.get("bucket") or config.source_bucket)
-    key = str(object_store.get("key") or payload.get("key") or "")
-    if not key:
-        raise RuntimeError(f"Missing object key for {raw_product_id}")
-    source_family = str(raw_product.get("source_family") or "")
-    if not is_decode_supported(source_family, key):
-        raw_product["decode"] = {
-            "status": "unsupported",
-            "updated_at": utc_now_iso(),
-            "reason": f"no decoder registered for source_family={source_family} key={key}",
-        }
-        raw_product["updated_at"] = utc_now_iso()
-        couch.upsert_document(raw_product_id, raw_product)
-        logger.info("Skipping unsupported decode for %s", raw_product_id)
-        return
-
+def process_upload_job(config: PlatformConfig, payload: dict[str, object]) -> None:
+    path = Path(str(payload["path"]))
+    if path.is_symlink():
+        raise ValueError("Symbolic links are not ingest sources")
+    path.resolve().relative_to(config.input_root.resolve())
+    before = path.stat(follow_symlinks=False)
     rustfs = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
-    with TemporaryDirectory() as td:
-        root = Path(td)
-        product_path = root / Path(key)
-        product_path.resolve().relative_to(root.resolve())
-        product_path.parent.mkdir(parents=True, exist_ok=True)
-        product_path.write_bytes(rustfs.get_object_bytes(bucket, key))
-        parsed = parse_product(product_path, airport_index(), root)
-    if parsed is None:
-        raw_product["decode"] = {
-            "status": "parse_failed",
-            "updated_at": utc_now_iso(),
-            "reason": "EMWIN parser returned no product",
-        }
-        raw_product["updated_at"] = utc_now_iso()
-        couch.upsert_document(raw_product_id, raw_product)
-        logger.info("Parser did not recognize %s; marked parse_failed", raw_product_id)
-        return
+    couch = CouchDBClient(config.couchdb_url, "catalog")
+    key = build_source_object_key(config.input_root, path)
+    doc_id = f"raw:{key}"
+    file_size = before.st_size
+    file_sha256 = sha256_file(path)
+    if file_signature(before) != file_signature(path.stat(follow_symlinks=False)):
+        raise RuntimeError(f"Source changed during hashing: {path}")
+    existing = couch.get_document(doc_id)
+    historical = payload.get("historical", False)
+    same_content = False
+    if existing is not None:
+        fingerprint = existing.get("fingerprint")
+        same_content = isinstance(fingerprint, dict) and fingerprint.get("sha256") == file_sha256 and fingerprint.get("size") == file_size
+        if same_content:
+            object_store = existing.get("object_store", {})
+            if existing.get("retention", {}).get("status") in {"deleted", "pending_delete"}:
+                return
+            if not payload.get("force") and rustfs.object_exists(str(object_store.get("bucket", config.source_bucket)), key):
+                if payload.get("dispatch", True):
+                    publish_followup(config, existing, schedule_projects=not historical)
+                return
+    source_family = str(payload.get("source_family") or source_family_for_path(path))
+    profile_id = retention_for_source_family(source_family, datetime.now(UTC))["profile"]
+    profile = CouchDBClient(config.couchdb_url, "control").get_document(f"retention-profile:{profile_id}")
+    object_meta = rustfs.put_object(config.source_bucket, key, path, checksum=file_sha256)
+    after = path.stat(follow_symlinks=False)
+    if file_signature(before) != file_signature(after):
+        raise RuntimeError(f"Source changed during upload: {path}")
+    document = None
 
-    decoded_doc_id = f"decoded:{raw_product_id}:emwin-v1"
+    def finish(current):
+        nonlocal document
+        current = current or {}
+        if (current.get("retention", {}).get("status") in {"deleted", "pending_delete"}
+                and current.get("fingerprint", {}).get("sha256") == file_sha256):
+            return None
+        document = build_raw_document(
+            path, key, before, file_sha256, object_meta, source_family,
+            profile=profile, existing=current, first_seen_at=payload.get("first_seen_at"),
+            dispatch_projects=payload.get("dispatch", True) and not historical,
+        )
+        checkpoint = current.get("filesystem")
+        if checkpoint and checkpoint.get("signature") == file_signature(before):
+            document["filesystem"] = {**checkpoint, "phase": "indexed", "updated": time.time()}
+        return document
+
+    if couch.update_document(doc_id, finish) and payload.get("dispatch", True):
+        publish_followup(config, document, schedule_projects=not historical)
+
+
+def process_decode_job(config: PlatformConfig, payload: dict[str, object], *, couch=None,
+                       rustfs=None, raw_product=None) -> dict:
+    if couch is None:
+        couch = CouchDBClient(config.couchdb_url, "catalog")
+    raw_product_id = str(payload["raw_product_id"])
+    if raw_product is None:
+        raw_product = couch.get_document(raw_product_id)
+    if not derivatives.is_available(raw_product):
+        return raw_product or {}
+    version = derivatives.source_version(raw_product)
+    if payload.get("source_version") and payload["source_version"] != version:
+        return raw_product
+    object_store = raw_product.get("object_store") or {}
+    key = object_store["key"]
+    decoder = decoder_for(raw_product.get("source_family"), key)
+
+    def commit(decode):
+        saved = None
+
+        def update(current):
+            nonlocal saved
+            if not derivatives.is_available(current) or derivatives.source_version(current) != version:
+                return None
+            saved = {**current, "decode": {**decode, "updated_at": utc_now_iso()}, "updated_at": utc_now_iso()}
+            return saved
+
+        return saved if couch.update_document(raw_product_id, update) else None
+
+    if not decoder:
+        return commit({"status": "unsupported", "reason": "no decoder registered for source family"}) or raw_product
+    if rustfs is None:
+        rustfs = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
+    if not object_store.get("bucket"):
+        raw_product = {**raw_product, "object_store": {**object_store, "bucket": config.source_bucket}}
+    try:
+        size_limit = 48 * 1024 * 1024 if decoder == "imagery" else 8 * 1024 * 1024
+        data = derivatives.read_source(rustfs, raw_product, size_limit)
+        fields = decode_fields(decoder, key, data, airport_index() if decoder == "emwin" else None)
+    except (InvalidProduct, derivatives.SourceTooLarge) as exc:
+        return commit({"status": "parse_failed", "reason": str(exc)}) or raw_product
+
+    decoded_doc_id = f"decoded:{raw_product_id}:{decoder}-v1:{version}"
     document = {
         "_id": decoded_doc_id,
         "type": "decoded_product",
         "doc_version": 1,
         "raw_product_id": raw_product_id,
-        "decoder_family": "emwin",
+        "decoder_family": decoder,
         "decoder_version": "v1",
         "created_at": utc_now_iso(),
         "updated_at": utc_now_iso(),
-        "title": parsed.title,
-        "summary": parsed.summary,
-        "product_type": parsed.product_type,
-        "station_codes": list(parsed.station_codes),
-        "detail_sections": [{"label": label, "value": value} for label, value in parsed.detail_sections],
-        "related_reports": [
-            {"code": code, "summary": summary, "plain": plain}
-            for code, summary, plain in parsed.related_reports
-        ],
+        **fields,
         "materialized_for": ["dashboard"],
         "lineage": {"derived_from": [raw_product_id]},
         "source_sha256": raw_product.get("fingerprint", {}).get("sha256"),
+        "source_version": version,
         "source_time": raw_product.get("source_time") or raw_product.get("created_at"),
-        "projection_status": "pending",
+        "projection_status": "pending" if decoder == "emwin" else "complete",
     }
-    couch.upsert_document(decoded_doc_id, document)
-    raw_product["decode"] = {
-        "status": "decoded",
-        "updated_at": utc_now_iso(),
-        "decoded_product_id": decoded_doc_id,
-    }
-    raw_product["updated_at"] = utc_now_iso()
-    couch.upsert_document(raw_product_id, raw_product)
-    if not payload.get("dispatch", True):
-        return
-    queue = RabbitQueueClient(config.rabbitmq_url)
-    try:
-        queue.publish("materialize-jobs", build_job("materialize-projection", {"decoded_product_id": decoded_doc_id}))
-    finally:
-        queue.close()
+    couch.create_document(decoded_doc_id, document)
+    committed = commit({"status": "decoded", "decoded_product_id": decoded_doc_id})
+    if committed and payload.get("dispatch", True):
+        publish_followup(config, committed, schedule_projects=not payload.get("historical", False))
+    return committed or raw_product
 
 
-def process_materialize_job(config: PlatformConfig, payload: dict[str, object]) -> None:
+def process_materialize_job(config: PlatformConfig, payload: dict[str, object], *,
+                            catalog=None, projections=None, decoded=None) -> None:
     decoded_id = str(payload["decoded_product_id"])
-    catalog = CouchDBClient(config.couchdb_url, "catalog")
-    projections = CouchDBClient(config.couchdb_url, "projections")
-    decoded = catalog.get_document(decoded_id)
+    if catalog is None:
+        catalog = CouchDBClient(config.couchdb_url, "catalog")
+    if projections is None:
+        projections = CouchDBClient(config.couchdb_url, "projections")
     if decoded is None:
-        raise RuntimeError(f"Missing decoded_product {decoded_id}")
+        decoded = catalog.get_document(decoded_id)
+    if decoded is None:
+        return
+    if decoded.get("decoder_family") not in {"emwin", None}:
+        return
+    raw = catalog.get_document(str(decoded.get("raw_product_id", "")))
+    if not derivatives.is_available(raw) or raw.get("decode", {}).get("decoded_product_id") != decoded_id:
+        return
 
-    station_codes = decoded.get("station_codes") or []
-    if not station_codes:
-        station_codes = ["UNSPECIFIED"]
+    station_codes = decoded.get("station_codes") or ["UNSPECIFIED"]
+    source_time = decoded.get("source_time") or decoded.get("created_at") or ""
+    minimum = datetime.min.replace(tzinfo=UTC)
+    time_key = parse_iso_datetime(source_time) or minimum
     for station_code in station_codes:
         station_doc_id = f"station:{station_code}:v1"
-        existing = projections.get_document(station_doc_id)
-        source_time = decoded.get("source_time") or decoded.get("created_at") or ""
-        if existing and str(existing.get("source_time", "")) > str(source_time):
-            continue
+        location = airport_index().get(station_code)
         document = {
             "_id": station_doc_id,
             "type": "station_view",
@@ -386,9 +488,24 @@ def process_materialize_job(config: PlatformConfig, payload: dict[str, object]) 
             "source_docs": [decoded_id],
             "rebuildable": True,
         }
-        projections.upsert_document(station_doc_id, document)
-    decoded["projection_status"] = "complete"
-    catalog.upsert_document(decoded_id, decoded)
+        if location:
+            document["location"] = {"name": location.name, "latitude": location.latitude,
+                                    "longitude": location.longitude}
+
+        def update(existing):
+            if existing:
+                last_time = parse_iso_datetime(existing.get("source_time")) or minimum
+                last_raw = (existing.get("latest_products") or [""])[0] or ""
+                if (last_time, last_raw) > (time_key, raw["_id"]):
+                    return None
+                if existing.get("source_docs") == [decoded_id] and existing.get("location") == document.get("location"):
+                    return None
+                document["created_at"] = existing.get("created_at", document["created_at"])
+            return document
+
+        projections.update_document(station_doc_id, update)
+    catalog.update_document(decoded_id, lambda current: {**current, "projection_status": "complete"}
+                            if current and current.get("projection_status") != "complete" else None)
 
 
 def seed_retention_profiles(config: PlatformConfig) -> None:
@@ -468,27 +585,42 @@ def process_retention_scan(config: PlatformConfig, payload: dict[str, object] | 
         pending_at = parse_iso_datetime(retention.get("pending_delete_at"))
         if status == "deleted":
             continue
+
+        def transition(current, **fields):
+            if not current or (current.get("retention") != retention or current.get("object_store") != object_store):
+                return None
+            return {**current, "retention": {**retention, **fields}, "updated_at": utc_now_iso()}
+
         if status != "pending_delete" or pending_at is None:
-            retention["status"] = "pending_delete"
-            retention["pending_delete_at"] = utc_now_iso()
-            document["retention"] = retention
-            document["updated_at"] = utc_now_iso()
-            catalog.upsert_document(doc_id, document)
-            write_retention_event(config, doc_id, "mark-pending-delete", "pending")
-            processed += 1
+            if catalog.update_document(doc_id, lambda current: transition(
+                    current, status="pending_delete", pending_delete_at=utc_now_iso())):
+                write_retention_event(config, doc_id, "mark-pending-delete", "pending")
+                processed += 1
             continue
 
         if pending_at is not None and now - pending_at < timedelta(seconds=config.retention_grace_seconds):
             continue
 
-        rustfs.delete_object(bucket, key)
-        retention["status"] = "deleted"
-        retention["deleted_at"] = utc_now_iso()
-        document["retention"] = retention
-        document["updated_at"] = utc_now_iso()
-        catalog.upsert_document(doc_id, document)
-        write_retention_event(config, doc_id, "delete-object", "complete")
-        processed += 1
+        if transition(catalog.get_document(doc_id)) is None:
+            continue
+        etag = object_store.get("etag")
+        if not etag:
+            head = rustfs.head_object_or_none(bucket, key)
+            if head:
+                fingerprint = document.get("fingerprint", {}).get("sha256") or object_store.get("sha256")
+                if fingerprint and head.get("Metadata", {}).get("sha256") != fingerprint:
+                    logger.warning("Retained %s because its stored checksum changed", doc_id)
+                    continue
+                etag = head.get("ETag")
+                if not etag:
+                    logger.warning("Retained %s because RustFS returned no ETag", doc_id)
+                    continue
+        if etag and not rustfs.delete_object(bucket, key, etag=etag):
+            logger.warning("Retained %s because RustFS rejected its previous ETag", doc_id)
+            continue
+        if catalog.update_document(doc_id, lambda current: transition(current, status="deleted", deleted_at=utc_now_iso())):
+            write_retention_event(config, doc_id, "delete-object", "complete")
+            processed += 1
     logger.info("Retention scan processed %s expired objects", processed)
     return processed
 
@@ -516,9 +648,24 @@ def process_metadata_retention_scan(config: PlatformConfig, payload: dict[str, o
                     continue
                 if parent:
                     deleted_at = parse_iso_datetime(parent.get("retention", {}).get("deleted_at"))
+                    if document.get("source_version") and document["source_version"] != derivatives.source_version(parent):
+                        deleted_at = deleted_at or updated_at
                 elif updated_at and updated_at < cutoff:
                     deleted_at = updated_at
-            if deleted_at and deleted_at < cutoff:
+            if doc_type == "raw_product_tombstone":
+                continue
+            if doc_type == "raw_product" and deleted_at and deleted_at < cutoff:
+                def compact(current):
+                    if not current or current.get("retention") != retention:
+                        return None
+                    identity = {key: current[key] for key in ("fingerprint", "filesystem") if key in current}
+                    return {"type": "raw_product_tombstone", "doc_version": 1, **identity,
+                            "retention": {"status": "deleted", "deleted_at": retention["deleted_at"]}}
+
+                if couch.update_document(doc_id, compact):
+                    write_retention_event(config, doc_id, "purge-metadata", "complete", detail=f"database={database}")
+                    processed += 1
+            elif deleted_at and deleted_at < cutoff:
                 couch.delete_document(doc_id)
                 write_retention_event(config, doc_id, "purge-metadata", "complete", detail=f"database={database}")
                 processed += 1
@@ -530,126 +677,295 @@ def process_metadata_retention_scan(config: PlatformConfig, payload: dict[str, o
     return processed
 
 
-def process_reconcile_scan(config: PlatformConfig, payload: dict | None = None) -> int:
-    catalog = CouchDBClient(config.couchdb_url, "catalog")
-    storage = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
-    repaired = 0
-    for document in catalog.iter_documents():
-        if document.get("type") != "raw_product" or document.get("retention", {}).get("status") in {"deleted", "pending_delete"}:
-            continue
-        location = document.get("object_store", {})
-        key = str(location.get("key", ""))
-        if not key:
-            continue
-        if not storage.object_exists(str(location.get("bucket", config.source_bucket)), key):
-            path = config.input_root / key
-            path.resolve().relative_to(config.input_root.resolve())
-            if path.is_file() and not path.is_symlink():
-                process_upload_job(config, {"path": str(path)})
-                repaired += 1
-            else:
-                document.setdefault("ingest", {})["status"] = "orphaned"
-                catalog.upsert_document(document["_id"], document)
-                logger.error("Missing object and source for %s", document["_id"])
-            continue
-        if document.get("ingest", {}).get("status") == "orphaned":
-            document["ingest"]["status"] = "indexed"
-            catalog.upsert_document(document["_id"], document)
-        publish_followup(config, document)
-    # An interrupted upload may have left a blob without a catalog document.
-    for item in storage.iter_objects(config.source_bucket):
-        key = item["Key"]
-        doc_id = f"raw:{key}"
-        if catalog.get_document(doc_id):
-            continue
+def audit_raw_object(config, storage, document) -> bool | None:
+    if document.get("type") != "raw_product" or document.get("retention", {}).get("status") in {"deleted", "pending_delete"}:
+        return None
+    location = document.get("object_store") or {}
+    fingerprint = document.get("fingerprint") or {}
+    checksum = fingerprint.get("sha256") or location.get("sha256")
+    size = location.get("size", fingerprint.get("size"))
+    key = location.get("key")
+    if not checksum or not isinstance(size, int) or not key or location.get("bucket") != config.source_bucket:
+        return None
+    try:
+        storage.verify_object(config.source_bucket, key, checksum, size)
+    except ObjectVerificationError as exc:
+        logger.error("Archive integrity check failed for %s: %s", document["_id"], exc)
+        return False
+    return True
+
+
+def reconcile_document(config, catalog, storage, document, *, integrity=None) -> int:
+    if document.get("retention", {}).get("status") in {"deleted", "pending_delete"}:
+        return 0
+    if document.get("type") not in {"raw_product", "derived_asset"}:
+        return 0
+    location = document.get("object_store", {})
+    key = str(location.get("key", ""))
+    if not key:
+        return 0
+    if document["type"] == "derived_asset":
+        return reconcile_derivative(config, catalog, storage, document)
+    if integrity is not True and not storage.object_exists(str(location.get("bucket", config.source_bucket)), key):
         path = config.input_root / key
         path.resolve().relative_to(config.input_root.resolve())
         if path.is_file() and not path.is_symlink():
             process_upload_job(config, {"path": str(path)})
+            return 1
         else:
-            head = storage.head_object(config.source_bucket, key)
-            source_family = source_family_for_path(Path(key))
-            now = utc_now_iso()
-            document = {
-                "_id": doc_id, "type": "raw_product", "doc_version": 1,
-                "created_at": now, "updated_at": now, "source_time": item["LastModified"].isoformat(),
-                "source_system": "satdump", "source_family": source_family,
-                "source_path": str(path), "fingerprint": {
-                    "size": head["ContentLength"], "sha256": head.get("Metadata", {}).get("sha256"),
-                },
-                "object_store": {"bucket": config.source_bucket, "key": key, "size": head["ContentLength"]},
-                "ingest": {"status": "indexed", "recovered_at": now},
-                "decode": {"status": "queued" if is_decode_supported(source_family, key) else "unsupported"},
-                "retention": retention_for_source_family(source_family, datetime.now(UTC)),
-            }
-            catalog.create_document(doc_id, document)
-            publish_followup(config, document)
-        write_retention_event(config, doc_id, "repair-missing-metadata", "complete")
-        repaired += 1
+            if document.get("ingest", {}).get("status") != "orphaned":
+                update_object_status(catalog, document, "orphaned")
+                logger.error("Missing object and source for %s", document["_id"])
+        return 0
+    if integrity is False:
+        return 0
+    if document.get("ingest", {}).get("status") == "orphaned":
+        update_object_status(catalog, document, "indexed")
+    publish_followup(config, document)
+    return 0
+
+
+def update_object_status(catalog, document, status):
+    def update(current):
+        if (not current or current.get("object_store") != document["object_store"] or
+                current.get("retention", {}).get("status") in {"pending_delete", "deleted"}):
+            return None
+        return {**current, "ingest": {**current.get("ingest", {}), "status": status}, "updated_at": utc_now_iso()}
+
+    catalog.update_document(document["_id"], update)
+
+
+def reconcile_derivative(config, catalog, storage, document) -> int:
+    project = document.get("project")
+    if project not in {"timelapse", "alerts", "analysis"}:
+        return 0
+    store = document["object_store"]
+    if store.get("bucket") != getattr(config, f"{project}_bucket"):
+        return 0
+    orphaned = document.get("ingest", {}).get("status") == "orphaned"
+    if storage.object_exists(store["bucket"], store["key"]):
+        if orphaned:
+            update_object_status(catalog, document, "indexed")
+        return 0
+    if not derivatives.asset_sources(catalog, document):
+        if not orphaned:
+            update_object_status(catalog, document, "orphaned")
+            logger.warning("Missing derivative and source versions for %s", document["_id"])
+        return 0
+    queue = RabbitQueueClient(config.rabbitmq_url)
+    try:
+        queue.publish(f"{project}-jobs", build_job(f"derive-{project}", {"rebuild_asset_id": document["_id"]}))
+    finally:
+        queue.close()
+    return 1
+
+
+def reconcile_object(config, catalog, storage, item) -> int:
+    key = item["Key"]
+    doc_id = f"raw:{key}"
+    existing = catalog.get_document(doc_id)
+    if existing and existing.get("type") != "ingest_candidate":
+        return 0
+    path = config.input_root / key
+    path.resolve().relative_to(config.input_root.resolve())
+    if path.is_file() and not path.is_symlink():
+        process_upload_job(config, {"path": str(path)})
+    else:
+        head = storage.head_object(config.source_bucket, key)
+        source_family = source_family_for_path(Path(key))
+        now = utc_now_iso()
+        document = {
+            "_id": doc_id, "type": "raw_product", "doc_version": 1,
+            "created_at": now, "updated_at": now, "source_time": item["LastModified"].isoformat(),
+            "source_system": "satdump", "source_family": source_family,
+            "source_path": str(path), "fingerprint": {
+                "size": head["ContentLength"], "sha256": head.get("Metadata", {}).get("sha256"),
+            },
+            "object_store": {"bucket": config.source_bucket, "key": key, "size": head["ContentLength"],
+                             "etag": head.get("ETag", "").strip('"')},
+            "ingest": {"status": "indexed", "recovered_at": now},
+            "decode": {"status": "queued" if is_decode_supported(source_family, key) else "unsupported"},
+            "retention": retention_for_source_family(source_family, datetime.now(UTC)),
+        }
+        def recover(current):
+            if current and current.get("type") != "ingest_candidate":
+                return None
+            return {**(current or {}), **document}
+
+        if not catalog.update_document(doc_id, recover):
+            return 0
+        publish_followup(config, document)
+    write_retention_event(config, doc_id, "repair-missing-metadata", "complete")
+    return 1
+
+
+def process_reconcile_scan(config: PlatformConfig, payload: dict | None = None) -> int:
+    catalog = CouchDBClient(config.couchdb_url, "catalog")
+    storage = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
+    budget = max(1, int((payload or {}).get("limit", config.reconcile_batch_size)))
+    repaired = 0
+    with open_file_state(config) as state:
+        cursor = state.cursor("catalog")
+        visited = 0
+        checked = failures = 0
+        for document in catalog.iter_documents(page_size=min(budget, 500), start_after=cursor or None, max_documents=budget):
+            integrity = audit_raw_object(config, storage, document)
+            if integrity is not None:
+                checked += 1
+                if not integrity:
+                    failures += 1
+                    state.set_cursor("last_integrity_failure", {"id": document["_id"], "at": utc_now_iso()})
+            repaired += reconcile_document(config, catalog, storage, document, integrity=integrity)
+            visited += 1
+            state.set_cursor("catalog", document["_id"])
+        if visited < budget:
+            state.set_cursor("catalog", "")
+        # S3 StartAfter is a key cursor, avoiding an unbounded list of object keys.
+        cursor = state.cursor("objects")
+        items, more = storage.list_object_page(config.source_bucket, cursor, min(budget, 500))
+        for item in items:
+            repaired += reconcile_object(config, catalog, storage, item)
+            state.set_cursor("objects", item["Key"])
+        if not more:
+            state.set_cursor("objects", "")
+        last_failure = state.cursor("last_integrity_failure") or None
+    CouchDBClient(config.couchdb_url, "operations").upsert_document(RECONCILE_ID, {
+        "_id": RECONCILE_ID, "type": "reconciliation_health", "doc_version": 1, "updated_at": utc_now_iso(),
+        "catalog_checked": visited, "objects_checked": len(items), "repairs": repaired,
+        "integrity_checked": checked, "integrity_failures": failures, "last_integrity_failure": last_failure,
+    })
+    logger.info("Reconciled at most %s catalog records and %s objects; repairs=%s", budget, min(budget, 500), repaired)
     return repaired
 
 
 def process_replay(config: PlatformConfig, payload: dict) -> int:
-    """Replay selected catalog work; migrations use the synchronous importer."""
+    """Publish selected jobs with the same routing and checks as live work."""
     action = payload.get("action", "decode")
-    if action not in {"decode", "materialize", "reconcile"}:
-        raise ValueError("Replay action must be decode, materialize, or reconcile")
-    if action == "reconcile":
-        return process_reconcile_scan(config)
+    if action not in {"ingest", "decode", "materialize", "reconcile", "analysis", "alerts", "timelapse"}:
+        raise ValueError(f"Unknown replay action: {action}")
+    queue = RabbitQueueClient(config.rabbitmq_url)
+    try:
+        if action == "reconcile":
+            queue.publish("reconcile-jobs", build_job("reconcile-storage", {}))
+            return 1
+        if action == "timelapse":
+            queue.publish("timelapse-jobs", build_job("derive-timelapse", {
+                key: payload[key] for key in ("sequence", "end", "hours", "format", "max_frames", "fps") if key in payload
+            }))
+            return 1
+        if action == "ingest":
+            return replay_ingest(config, payload, queue)
+        return replay_catalog(config, action, payload, queue)
+    finally:
+        queue.close()
+
+
+def matches_replay_selection(payload: dict, raw_id: str, family: str | None, when: datetime | None) -> bool:
+    if payload.get("raw_product_id") and raw_id != payload["raw_product_id"]:
+        return False
+    if payload.get("family") and family != payload["family"]:
+        return False
+    for field, is_start in (("start", True), ("end", False)):
+        if payload.get(field):
+            bound = parse_iso_datetime(payload[field])
+            if bound is None:
+                raise ValueError(f"Invalid {field} timestamp")
+            if when is None or (when < bound if is_start else when >= bound):
+                return False
+    return True
+
+
+def replay_ingest(config, payload, queue) -> int:
+    count = 0
+    for path, stat in iter_source_entries(config.input_root):
+        family = source_family_for_path(path)
+        raw_id = f"raw:{build_source_object_key(config.input_root, path)}"
+        if not matches_replay_selection(payload, raw_id, family, datetime.fromtimestamp(stat.st_mtime, UTC)):
+            continue
+        queue.publish("ingest-jobs", build_job("ingest-source-file", {
+            "path": str(path), "source_family": family, "historical": True,
+        }))
+        count += 1
+    return count
+
+
+def replay_catalog(config, action, payload, queue) -> int:
     catalog = CouchDBClient(config.couchdb_url, "catalog")
     count = 0
-    for document in catalog.iter_documents():
-        if payload.get("raw_product_id") and document.get("raw_product_id", document["_id"]) != payload["raw_product_id"]:
+    selected_id = payload.get("raw_product_id")
+    candidates = [catalog.get_document(str(selected_id))] if selected_id else catalog.iter_documents()
+    for document in candidates:
+        if not derivatives.is_available(document):
             continue
-        if action == "decode" and document.get("type") == "raw_product" and document.get("retention", {}).get("status") == "active":
-            if is_decode_supported(str(document.get("source_family", "")), str(document.get("object_store", {}).get("key", ""))):
-                process_decode_job(config, {"raw_product_id": document["_id"]})
-                count += 1
-        elif action == "materialize" and document.get("type") == "decoded_product":
-            process_materialize_job(config, {"decoded_product_id": document["_id"]})
-            count += 1
+        family = document.get("source_family")
+        when = parse_iso_datetime(document.get("source_time") or document.get("created_at"))
+        raw_id = document["_id"]
+        if not matches_replay_selection(payload, raw_id, family, when):
+            continue
+        work = {"raw_product_id": raw_id, "source_version": derivatives.source_version(document)}
+        decoded_id = document.get("decode", {}).get("decoded_product_id")
+        if action == "decode" and is_decode_supported(family, document["object_store"]["key"]):
+            queue.publish("decode-jobs", build_job("decode-product", {**work, "historical": True}))
+        elif action == "materialize" and decoded_id:
+            queue.publish("materialize-jobs", build_job("materialize-projection", {"decoded_product_id": decoded_id}))
+        elif action == "analysis" and family in {"goes-imagery", "emwin-graphic"}:
+            queue.publish("analysis-jobs", build_job("derive-analysis", work))
+        elif action == "alerts" and decoded_id and derivatives.alert_family(document):
+            queue.publish("alerts-jobs", build_job("derive-alerts", work))
+        else:
+            continue
+        count += 1
     return count
 
 
 def run_periodic_controller(config: PlatformConfig, callback) -> None:
-    RabbitQueueClient(config.rabbitmq_url).declare_standard_queues()
+    lock = threading.Lock()
+
+    def handle(payload=None):
+        with lock:
+            return callback(config, payload)
+
+    threading.Thread(target=run_consumer, args=(config, handle), name=f"{config.role}-queue", daemon=True).start()
+    interval = config.reconcile_interval_seconds if config.role == "reconciler" else config.retention_interval_seconds
     while True:
         try:
-            callback(config, {"limit": 10000})
+            handle()
         except Exception:
             logger.exception("Periodic controller failed for role=%s", config.role)
-        time.sleep(config.retention_interval_seconds)
+        time.sleep(interval)
 
 
-def run_consumer(config: PlatformConfig, handler_name: str) -> None:
-    queue_name = queue_name_for_role(config.role)
-    if not queue_name:
-        raise RuntimeError(f"No queue mapped for role {config.role}")
+def run_consumer(config: PlatformConfig, handler, *, queue_name: str | None = None) -> None:
+    queue_name = queue_name or queue_name_for_role(config.role)
     queue = RabbitQueueClient(config.rabbitmq_url)
-    queue.declare_standard_queues()
-    handlers = {
-        "ingest-uploader": lambda payload: process_upload_job(config, payload),
-        "decoder-worker": lambda payload: process_decode_job(config, payload),
-        "materializer-worker": lambda payload: process_materialize_job(config, payload),
-        "retention-controller": lambda payload: process_retention_scan(config, payload),
-        "metadata-retention-controller": lambda payload: process_metadata_retention_scan(config, payload),
-        "reconciler": lambda payload: process_reconcile_scan(config, payload),
-        "backfill-runner": lambda payload: process_replay(config, payload),
-    }
     import pika
 
     while True:
         try:
-            queue.consume_forever(queue_name, handlers[config.role])
+            queue.declare_standard_queues()
+            queue.consume_forever(queue_name, handler)
         except (pika.exceptions.AMQPError, OSError):
             logger.exception("Consumer disconnected; reconnecting")
             time.sleep(5)
 
 
+def route_legacy_derivative(config, payload):
+    project = payload["project"]
+    if project not in {"alerts", "analysis", "timelapse"}:
+        raise ValueError(f"Unknown derivative project: {project}")
+    queue = RabbitQueueClient(config.rabbitmq_url)
+    try:
+        queue.publish(f"{project}-jobs", build_job(f"derive-{project}", payload))
+    finally:
+        queue.close()
+
+
 def run_service(config: PlatformConfig) -> None:
-    if config.role in {"observability-agent", "alerts-worker", "timelapse-worker", "analysis-worker"}:
-        raise NotImplementedError(f"{config.role} is a planned extension, not a deployed service")
+    if config.role == "observability-agent":
+        run_observability(config)
+        return
     if config.role != "bootstrap":
+        wait_for_archive_import(config)
         start_health_server(config)
     logger.info("Starting role=%s service=%s", config.role, config.service_name)
     if config.role == "ingest-watcher":
@@ -659,6 +975,9 @@ def run_service(config: PlatformConfig) -> None:
         CouchDBClient(config.couchdb_url, "catalog").ensure_databases(["catalog", "projections", "control", "operations"])
         for database in ["catalog", "projections"]:
             CouchDBClient(config.couchdb_url, database).ensure_type_view()
+        catalog = CouchDBClient(config.couchdb_url, "catalog")
+        catalog.ensure_archive_view()
+        catalog.ensure_imagery_view()
         rustfs = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
         for bucket in [
             config.source_bucket,
@@ -674,14 +993,20 @@ def run_service(config: PlatformConfig) -> None:
     elif config.role == "reconciler":
         run_periodic_controller(config, process_reconcile_scan)
     elif config.role == "backfill-runner":
-        run_consumer(config, config.role)
+        threading.Thread(target=run_consumer, args=(config, lambda payload: route_legacy_derivative(config, payload)),
+                         kwargs={"queue_name": "derivative-jobs"}, name="derivative-router", daemon=True).start()
+        run_consumer(config, lambda payload: process_replay(config, payload))
     elif config.role == "retention-controller":
         run_periodic_controller(config, process_retention_scan)
     elif config.role == "metadata-retention-controller":
         run_periodic_controller(config, process_metadata_retention_scan)
-    elif config.role == "catalog-api":
-        threading.Event().wait()
-    elif config.enable_queue_consumer or queue_name_for_role(config.role):
-        run_consumer(config, config.role)
     else:
-        threading.Event().wait()
+        project = config.role.removesuffix("-worker")
+        if project in {"alerts", "timelapse", "analysis"} and project != config.role:
+            run_consumer(config, lambda payload: derivatives.run_derivative(config, project, payload))
+            return
+        handler = {"ingest-uploader": process_upload_job, "decoder-worker": process_decode_job,
+                   "materializer-worker": process_materialize_job}.get(config.role)
+        if handler is None:
+            raise ValueError(f"Unsupported service role: {config.role}")
+        run_consumer(config, lambda payload: handler(config, payload))

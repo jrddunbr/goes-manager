@@ -16,8 +16,10 @@ import time
 REPO = Path(__file__).resolve().parents[1]
 COMPOSE = REPO / "compose.object-platform.yml"
 CORE = ["rustfs", "couchdb", "rabbitmq"]
+WEB_SERVICES = ["catalog-api", "dashboard-api", "goes-dashboard"]
 WORKERS = ["ingest-watcher", "ingest-uploader", "decoder-worker", "materializer-worker",
-           "catalog-api", "dashboard-api", "goes-dashboard", "reconciler", "backfill-runner"]
+           "alerts-worker", "analysis-worker", "timelapse-worker", "catalog-api", "dashboard-api",
+           "goes-dashboard", "reconciler", "backfill-runner", "observability-agent"]
 IMAGES = {
     "RUSTFS_IMAGE": "docker.io/rustfs/rustfs:1.0.5",
     "COUCHDB_IMAGE": "docker.io/library/couchdb:3.5.0",
@@ -30,6 +32,62 @@ def run(command, *, capture=False, env=None):
     result = subprocess.run(command, cwd=REPO, env=env, check=True, text=True,
                             stdout=subprocess.PIPE if capture else None)
     return result.stdout.strip() if capture else ""
+
+
+def ensure_pinned_image(key, image, env):
+    if "@sha256:" in image:
+        try:
+            run(["podman", "image", "exists", image], env=env)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 1:
+                raise
+            run(["podman", "pull", image], env=env)
+        return image
+
+    run(["podman", "pull", image], env=env)
+    images = json.loads(run(["podman", "image", "inspect", image], capture=True, env=env))
+    digests = images[0].get("RepoDigests", [])
+    if not digests:
+        raise RuntimeError(f"No registry digest for {key}")
+    return digests[0]
+
+
+def dashboard_urls(bind: str, port: int, path: str = "/") -> list[str]:
+    if bind != "0.0.0.0":
+        return [f"http://{bind}:{port}{path}"]
+    try:
+        addresses = subprocess.run(
+            ["ip", "-j", "-4", "address", "show", "up", "scope", "global"],
+            capture_output=True, text=True, check=True, timeout=3,
+        )
+        interfaces = json.loads(addresses.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    return list(dict.fromkeys(
+        f"http://{address['local']}:{port}{path}"
+        for interface in interfaces if "LOWER_UP" in interface.get("flags", [])
+        for address in interface.get("addr_info", []) if address.get("family") == "inet"
+    ))
+
+
+def print_dashboard_address(name, bind, port, path="/"):
+    urls = dashboard_urls(bind, port, path)
+    if urls:
+        print(f"{name}: {', '.join(urls)}", flush=True)
+    else:
+        print(f"{name} is listening on all IPv4 interfaces on port {port} at {path}", flush=True)
+
+
+def check_compose_provider(command):
+    help_text = run([command, "--help"], capture=True)
+    required = ("--in-pod", "--profile", "--env-file", "config")
+    missing = [option for option in required if option not in help_text]
+    if missing:
+        raise ValueError(
+            f"Incompatible Compose provider {command}: missing {', '.join(missing)}. "
+            "Install podman-compose 1.6.0 and select it with --compose-provider "
+            "~/.local/bin/podman-compose. Podman 4.3.1 can stay installed."
+        )
 
 
 def load_env(path):
@@ -61,12 +119,29 @@ def save_env(path, values):
     temporary.replace(path)
 
 
+def service_container_ids(service, env, project="goes-object-platform"):
+    # podman-compose ps has no positional service filter, even in provider 1.6.
+    return run(["podman", "ps", "--all", "--quiet",
+                "--filter", f"label=io.podman.compose.project={project}",
+                "--filter", f"label=io.podman.compose.service={service}"],
+               capture=True, env=env).splitlines()
+
+
+def stop_existing_workers(names, env):
+    ids = []
+    for service in names:
+        ids.extend(service_container_ids(service, env))
+    if ids:
+        run(["podman", "stop", *ids], env=env)
+
+
 def wait_healthy(compose, names, env, timeout):
     deadline = time.monotonic() + timeout
     pending = set(names)
+    project = compose[compose.index("-p") + 1] if "-p" in compose else "goes-object-platform"
     while pending:
         for service in list(pending):
-            ids = run([*compose, "ps", "-q", service], capture=True, env=env).splitlines()
+            ids = service_container_ids(service, env, project)
             if not ids:
                 continue
             states = json.loads(run(["podman", "inspect", *ids], capture=True, env=env))
@@ -79,16 +154,45 @@ def wait_healthy(compose, names, env, timeout):
         time.sleep(3)
 
 
-def tree_size(root):
+def tree_size(root, *, progress_interval=2.0):
+    """Count regular files with one stat each; never follow archive symlinks."""
     total = 0
     count = 0
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
-        for name in files:
-            path = Path(directory) / name
-            if not path.is_symlink() and path.is_file():
-                total += path.stat().st_size
-                count += 1
+    directories = 0
+    disappeared = 0
+    started = time.monotonic()
+    last_progress = started
+    pending = [os.fspath(root)]
+    print(f"Scanning source tree: {root} (counting files and sizes; no file contents read)", flush=True)
+    while pending:
+        directory = pending.pop()
+        try:
+            # DirEntry type checks reuse filesystem metadata instead of repeatedly
+            # calling pathlib.stat for every directory and file.
+            with os.scandir(directory) as entries:
+                directories += 1
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                            count += 1
+                    except FileNotFoundError:
+                        disappeared += 1
+                    now = time.monotonic()
+                    if now - last_progress >= progress_interval:
+                        print(f"Scanning: {count:,} files, {total / 1024**3:.2f} GiB, "
+                              f"{directories:,} directories, {now - started:.0f}s elapsed; "
+                              f"current directory: {directory!r}", flush=True)
+                        last_progress = now
+        except FileNotFoundError:
+            disappeared += 1
+    print(f"Scan complete: {count:,} files in {directories:,} directories "
+          f"({time.monotonic() - started:.1f}s).", flush=True)
+    if disappeared:
+        print(f"Source changed during scan: {disappeared:,} entries disappeared; "
+              "rerun with source writes paused for a stable count.", flush=True)
     return count, total
 
 
@@ -96,7 +200,7 @@ def systemd_unit(compose, env_file, source, data):
     # systemd syntax is separate from shell quoting; escape specifiers and quotes.
     def quote(value):
         return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
-    executable = shutil.which("podman-compose") or "/usr/bin/podman-compose"
+    executable = compose[0] if compose else (shutil.which("podman-compose") or "/usr/bin/podman-compose")
     base = [executable, "--in-pod", "false", "--profile", "tools", "--profile", "retention", "--env-file", env_file, "-p", "goes-object-platform", "-f", COMPOSE]
     return f'''[Unit]
 Description=GOES object platform (Podman)
@@ -123,10 +227,19 @@ def main(argv=None):
     parser.add_argument("--source", type=Path, required=True, help="Root of existing data; mounted read-only")
     parser.add_argument("--data-dir", type=Path, required=True, help="Dedicated platform directory on mounted SSD")
     parser.add_argument("--env-file", type=Path, default=REPO / ".env.object-platform")
+    parser.add_argument("--compose-provider", help="Path to a compatible podman-compose executable")
     parser.add_argument("--plan", action="store_true", help="Read-only preflight; no Podman or filesystem changes")
-    parser.add_argument("--skip-migration", action="store_true", help="Start live ingest without a verified archive import")
+    parser.add_argument("--skip-scan", action="store_true",
+                        help="Skip the preflight source count and free-space estimate")
+    migration_mode = parser.add_mutually_exclusive_group()
+    migration_mode.add_argument("--skip-migration", action="store_true", help="Start live ingest without an archive import")
+    migration_mode.add_argument("--serve-during-migration", action="store_true",
+                                help="Start the web services before running the archive import")
+    migration_mode.add_argument("--detach-migration", action="store_true",
+                                help="Deploy the platform and run the archive import in a detached Podman container")
     parser.add_argument("--enable-retention", action="store_true", help="Enable object deletion after successful import")
-    parser.add_argument("--dashboard-bind", default="127.0.0.1", help="Use 0.0.0.0 for LAN dashboard access")
+    parser.add_argument("--dashboard-bind",
+                        help="IPv4 address for dashboards and metrics (defaults to the saved setting or 0.0.0.0)")
     parser.add_argument("--ssd-mount", type=Path, help="SSD mount point; defaults to data-dir parent")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args(argv)
@@ -144,26 +257,41 @@ def main(argv=None):
         parser.error("data-dir must be inside the SSD mount")
     if not args.plan and not mount.is_mount():
         parser.error(f"SSD is not mounted at {mount}; refusing to write platform data elsewhere")
-    count, size = tree_size(source)
+    provider = None
+    if not args.plan:
+        if not shutil.which("podman"):
+            parser.error("Install Podman before deployment")
+        requested_provider = str(Path(args.compose_provider).expanduser()) if args.compose_provider else "podman-compose"
+        provider = shutil.which(requested_provider)
+        if not provider:
+            parser.error("Install podman-compose 1.6.0 and select it with --compose-provider")
+        try:
+            check_compose_provider(provider)
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+    required = None
+    if args.skip_scan:
+        print(f"Source: {source} (preflight scan skipped)", flush=True)
+    else:
+        count, size = tree_size(source)
+        required = int(size * 1.15) + 1024 ** 3
+        print(f"Source: {source} ({count:,} regular files, {size / 1024**3:.2f} GiB)", flush=True)
+        if not args.plan and not count:
+            parser.error("Source tree is empty; use the actual SatDump data directory")
     free = shutil.disk_usage(data if data.exists() else data.parent).free
-    required = int(size * 1.15) + 1024 ** 3
-    print(f"Source: {source} ({count:,} regular files, {size / 1024**3:.2f} GiB)", flush=True)
     print(f"Platform SSD directory: {data}; free: {free / 1024**3:.2f} GiB", flush=True)
-    print("Import retains originals and verifies every object by reading back its SHA-256.", flush=True)
+    print("Import retains originals and records SHA-256 after upload. The reconciler checks stored bytes separately.", flush=True)
     if args.plan:
-        print(f"Conservative initial free-space requirement: {required / 1024**3:.2f} GiB")
+        if required is not None:
+            print(f"Conservative initial free-space requirement: {required / 1024**3:.2f} GiB")
         print("Plan only: no files changed or containers started.")
         return 0
-    if not count:
-        parser.error("Source tree is empty; use the actual SatDump data directory")
     existing = load_env(env_file)
     for key, value in [("OBJECT_PLATFORM_SOURCE_DIR", source), ("OBJECT_PLATFORM_DATA_DIR", data)]:
         if key in existing and Path(existing[key]).resolve() != value:
             parser.error(f"{key} differs from existing deployment; use its original paths")
-    if not existing and free < required:
+    if required is not None and not existing and free < required:
         parser.error("Not enough free SSD space for an initial import plus headroom")
-    if not shutil.which("podman") or not shutil.which("podman-compose"):
-        parser.error("Install podman and podman-compose first (64-bit Raspberry Pi OS)")
     os.umask(0o077)
     data.mkdir(exist_ok=True)
     lock = (data / "deploy.lock").open("w")
@@ -171,12 +299,20 @@ def main(argv=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         parser.error("Another deployment or migration is using this SSD directory")
+    migration_ids = service_container_ids("migration", None)
+    if migration_ids:
+        containers = json.loads(run(["podman", "inspect", *migration_ids], capture=True))
+        if any(container["State"].get("Running") or container["State"].get("Status") == "paused"
+               for container in containers):
+            parser.error("Archive import is already active. Check podman logs goes-object-platform_migration_1")
     for name in ["rustfs", "rustfs-logs", "couchdb", "rabbitmq", "migration", "testdata"]:
         (data / name).mkdir(exist_ok=True)
     values = {**IMAGES, **existing}
+    dashboard_bind = args.dashboard_bind or existing.get("OBJECT_PLATFORM_DASHBOARD_BIND") or "0.0.0.0"
     values.update(OBJECT_PLATFORM_SOURCE_DIR=str(source), OBJECT_PLATFORM_DATA_DIR=str(data),
-                  OBJECT_PLATFORM_DASHBOARD_BIND=args.dashboard_bind,
-                  OBJECT_PLATFORM_RETENTION_ENABLED="false")
+                  OBJECT_PLATFORM_DASHBOARD_BIND=dashboard_bind,
+                  OBJECT_PLATFORM_RETENTION_ENABLED="false",
+                  OBJECT_PLATFORM_ARCHIVE_IMPORT_ID=secrets.token_hex(16) if args.detach_migration else "")
     for key in ["COUCHDB_PASSWORD", "RABBITMQ_PASSWORD", "RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY"]:
         if not values.get(key):
             values[key] = secrets.token_hex(24)
@@ -190,37 +326,43 @@ def main(argv=None):
     env = dict(os.environ)
     # Do not let stale shell exports silently override this deployment's saved settings.
     env.update(values)
-    compose = ["podman-compose", "--in-pod", "false", "--profile", "tools", "--profile", "retention", "--env-file", str(env_file), "-p", "goes-object-platform", "-f", str(COMPOSE)]
+    compose = [provider, "--in-pod", "false", "--profile", "tools", "--profile", "retention", "--env-file", str(env_file), "-p", "goes-object-platform", "-f", str(COMPOSE)]
     run([*compose, "config"], capture=True, env=env)
     run(["podman", "info", "--format", "{{.Host.Arch}}"], env=env)
-    # Resolve moving base tags once and persist exact registry digests for later deployments.
+    # Resolve tags once. Restore a saved digest only if Podman no longer has it.
     for key in IMAGES:
-        run(["podman", "pull", values[key]], env=env)
-        images = json.loads(run(["podman", "image", "inspect", values[key]], capture=True, env=env))
-        digests = images[0].get("RepoDigests", [])
-        if not digests:
-            raise RuntimeError(f"No registry digest for {key}")
-        values[key] = digests[0]
+        values[key] = ensure_pinned_image(key, values[key], env)
     save_env(env_file, values)
     env.update(values)
-    run(["podman", "build", "--build-arg", f"PYTHON_IMAGE={values['PYTHON_IMAGE']}",
+    run(["podman", "build", "--layers", "--pull=never", "--build-arg", f"PYTHON_IMAGE={values['PYTHON_IMAGE']}",
          "-f", "containers/object-platform/Containerfile", "-t", "localhost/goes-object-platform:0.1.0", "."], env=env)
-    # Stop consumers/controllers while the importer operates synchronously; preserve queued jobs.
-    run([*compose, "stop", *WORKERS, "retention-controller", "metadata-retention-controller"], env=env)
-    run([*compose, "up", "-d", *CORE], env=env)
+    # Stop the existing workers before either import mode takes ownership of writes.
+    stop_existing_workers([*WORKERS, "retention-controller", "metadata-retention-controller"], env)
+    run([*compose, "up", "-d", "--no-build", *CORE], env=env)
     wait_healthy(compose, CORE, env, args.timeout)
     run([*compose, "exec", "-T", "rabbitmq", "rabbitmqctl", "set_policy", "goes-bounds", ".*",
          '{"max-length-bytes":268435456,"overflow":"reject-publish"}', "--apply-to", "queues"], env=env)
-    run([*compose, "run", "--rm", "platform-init"], env=env)
-    if not args.skip_migration:
-        run([*compose, "run", "--rm", "migration"], env=env)
+    run([*compose, "run", "--rm", "-T", "platform-init"], env=env)
+    early_services = WEB_SERVICES if args.serve_during_migration else []
+    if early_services:
+        run([*compose, "up", "-d", "--no-build", "--force-recreate", *early_services], env=env)
+        wait_healthy(compose, early_services, env, args.timeout)
+        print_dashboard_address("GOES archive available during import", dashboard_bind, 18090, "/archive")
+    migration_compose = [compose[0], "--podman-run-args=--stop-timeout=15", *compose[1:]]
+    if not (args.skip_migration or args.detach_migration):
+        run([*migration_compose, "run", "--rm", "-T", "migration", "python", "-m", "object_platform_migration"], env=env)
     if args.enable_retention:
         values["OBJECT_PLATFORM_RETENTION_ENABLED"] = "true"
         save_env(env_file, values)
         env.update(values)
     enabled = WORKERS + (["retention-controller", "metadata-retention-controller"] if args.enable_retention else [])
-    run([*compose, "up", "-d", "--force-recreate", *enabled], env=env)
-    wait_healthy(compose, enabled, env, args.timeout)
+    remaining = [service for service in enabled if service not in early_services]
+    run([*compose, "up", "-d", "--no-build", "--force-recreate", *remaining], env=env)
+    if args.detach_migration:
+        wait_healthy(compose, WEB_SERVICES, env, args.timeout)
+        run([*migration_compose, "up", "-d", "--no-build", "--force-recreate", "migration"], env=env)
+    else:
+        wait_healthy(compose, enabled, env, args.timeout)
     unit = systemd_unit(compose, env_file, source, data)
     unit = unit.replace("[Service]", f"ConditionPathIsMountPoint={mount}\n\n[Service]")
     if args.enable_retention:
@@ -228,8 +370,17 @@ def main(argv=None):
         unit = unit.replace('"backfill-runner"', '"backfill-runner" "retention-controller" "metadata-retention-controller"')
     unit_path = data / "goes-object-platform.service"
     unit_path.write_text(unit)
-    print(f"Deployment ready. Migration report: {data / 'migration/latest.json'}")
-    print(f"Dashboard: http://{args.dashboard_bind}:18094 ; object API: http://{args.dashboard_bind}:18090/api/summary")
+    if args.detach_migration:
+        print("Dashboards ready. Writer services will become ready after archive import.")
+        print("Follow the detached job with podman logs -f goes-object-platform_migration_1")
+    else:
+        print("Deployment ready.")
+    print(f"Migration report: {data / 'migration/latest.json'}")
+    print_dashboard_address("GOES Platform home", dashboard_bind, 18090)
+    print_dashboard_address("GOES archive", dashboard_bind, 18090, "/archive")
+    print_dashboard_address("EMWIN dashboard", dashboard_bind, 18094)
+    print_dashboard_address("Platform metrics", dashboard_bind, 18095, "/metrics")
+    print_dashboard_address("Platform health snapshot", dashboard_bind, 18095, "/snapshot")
     print(f"Boot unit prepared: {unit_path} (installation steps in deployment docs)")
     return 0
 
@@ -237,6 +388,9 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\nStopped by user. Source files were retained.", file=sys.stderr)
+        raise SystemExit(130)
     except (subprocess.CalledProcessError, RuntimeError, ValueError, OSError) as exc:
         print(f"Deployment stopped: {exc}", file=sys.stderr)
         print("Source files were retained. Correct the error and rerun the same command.", file=sys.stderr)

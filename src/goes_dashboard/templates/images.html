@@ -341,7 +341,9 @@
               <div class="eyebrow">EMWIN images last {{ state.hours }} hours</div>
               <h1>Graphic product dashboard</h1>
               <p class="subtitle">All EMWIN images are separated from the station map and organized by product category.</p>
-              <p class="meta">Source root: <code>{{ state.root }}</code> · <a href="/">Back to station dashboard</a></p>
+              <nav class="meta" aria-label="Platform">
+                <a href="{{ platform_url(18090) }}">Home</a> · <a href="{{ url_for('index') }}">Back to station dashboard</a>
+              </nav>
             </div>
             <div class="meta">{{ state.counts.images }} images across {{ state.counts.categories }} categories</div>
           </div>

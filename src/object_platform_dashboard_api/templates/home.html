@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GOES Platform</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; color: CanvasText; background: Canvas; }
+    main { max-width: 60rem; margin: 0 auto; padding: clamp(1.5rem, 6vw, 4rem) 1.25rem; }
+    h1 { margin: 0 0 2rem; font-size: clamp(2rem, 6vw, 3.25rem); letter-spacing: -.04em; }
+    h2 { font-size: 1.125rem; margin: 0 0 .75rem; }
+    section + section { margin-top: 2rem; }
+    ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .8rem; margin: 0; padding: 0; list-style: none; }
+    li { display: flex; }
+    a { display: block; flex: 1; padding: 1rem; border: 1px solid GrayText; border-radius: .6rem; color: LinkText; text-underline-offset: .2em; }
+    a:focus-visible { outline: 3px solid LinkText; outline-offset: 3px; }
+    a:hover { background: color-mix(in srgb, Canvas 92%, LinkText); }
+    span { display: block; margin-top: .35rem; color: CanvasText; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>GOES Platform</h1>
+    <section aria-labelledby="products-heading">
+      <h2 id="products-heading">Satellite and weather data</h2>
+      <ul>
+        <li><a href="{{ url_for('index') }}"><strong>GOES Archive</strong><span>Browse, preview, and download stored satellite products.</span></a></li>
+        <li><a href="{{ platform_url(18094) }}"><strong>EMWIN Station Map</strong><span>Explore station reports and recent weather bulletins.</span></a></li>
+        <li><a href="{{ platform_url(18094, '/images') }}"><strong>EMWIN Imagery</strong><span>Open the radar, satellite, and forecast image tabs.</span></a></li>
+      </ul>
+    </section>
+    <section aria-labelledby="status-heading">
+      <h2 id="status-heading">Platform status</h2>
+      <ul>
+        <li><a href="{{ platform_url(18095, '/snapshot') }}"><strong>Health Snapshot</strong><span>Service readiness, queue depth, and integrity checks.</span></a></li>
+        <li><a href="{{ platform_url(18095, '/metrics') }}"><strong>Metrics</strong><span>Prometheus metrics for the platform.</span></a></li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>

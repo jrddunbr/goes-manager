@@ -34,7 +34,7 @@ The host deployment script still runs with Python 3.11+ and Podman 4.3.1. It
 supplies the newer application runtime through containers. Existing saved
 Python-image pins must be updated explicitly, as described in the deployment guide.
 
-The unit suite covers import resume, readback failure reporting, path confinement,
+The unit suite covers import resume, interrupted-batch commits, separate integrity audits, path confinement,
 symlink exclusion, recovery of missing jobs and metadata, retention holds, profile
 preservation, pagination during deletion, queue confirmation/acknowledgement order,
 SSD mount refusal, deployment ordering and failure behavior, and credential reuse.
@@ -52,3 +52,22 @@ expectations, including the polygon coordinate mean of -87.923 degrees.
 No production migration, source deletion, remote Git update, or Pi deployment was
 performed during these tests. Follow the deployment guide to import the actual
 SSD source tree and retain the resulting complete verification report.
+
+## Object archive and project workers
+
+On 2026-11-18, all 86 tests passed with Python 3.14. The packaged application
+image and Compose configuration were validated on an x86-64 host. An isolated
+Podman stack ran RustFS 1.0.5, CouchDB 3.5.0, and RabbitMQ 4.2.0 with synthetic
+SatDump files.
+
+- Imported and verified 12 archive files, then reused all 12 receipts on rerun.
+- Verified live ingest, EMWIN and CBOR decoding, image metadata, and station projections.
+- Verified archive pagination, product details, and a partial-content file download.
+- Produced alert packages and image statistics. A local webhook receiver verified
+  retry and deduplication after receipt storage.
+- Produced MP4, replayed the same sequence as WebM and GIF, and rebuilt a missing
+  MP4 with the original bytes and retention state.
+- Verified queue metrics, conditional deletion after an ETag change, and raw
+  metadata tombstones.
+
+Deployment and performance on the target Raspberry Pi remain to be verified.

@@ -23,12 +23,18 @@ class PlatformConfig:
     retention_interval_seconds: int
     retention_grace_seconds: int
     metadata_retention_days: int
+    reconcile_batch_size: int = 500
+    reconcile_interval_seconds: int = 60
     retention_enabled: bool = False
     source_bucket: str = "goes-source"
     dashboard_bucket: str = "goes-dashboard"
     timelapse_bucket: str = "goes-timelapse"
     alerts_bucket: str = "goes-alerts"
     analysis_bucket: str = "goes-analysis"
+    observability_interval_seconds: int = 60
+    monitored_services: tuple[str, ...] = ()
+    alert_webhook_url: str = ""
+    archive_import_id: str = ""
 
 
 def load_config() -> PlatformConfig:
@@ -47,6 +53,13 @@ def load_config() -> PlatformConfig:
         scan_interval_seconds=int(os.environ.get("OBJECT_PLATFORM_SCAN_INTERVAL_SECONDS", "30")),
         retention_interval_seconds=int(os.environ.get("OBJECT_PLATFORM_RETENTION_INTERVAL_SECONDS", "3600")),
         retention_grace_seconds=int(os.environ.get("OBJECT_PLATFORM_RETENTION_GRACE_SECONDS", "86400")),
+        reconcile_batch_size=int(os.environ.get("OBJECT_PLATFORM_RECONCILE_BATCH_SIZE", "500")),
+        reconcile_interval_seconds=int(os.environ.get("OBJECT_PLATFORM_RECONCILE_INTERVAL_SECONDS", "60")),
         retention_enabled=os.environ.get("OBJECT_PLATFORM_RETENTION_ENABLED", "false").lower() == "true",
         metadata_retention_days=int(os.environ.get("OBJECT_PLATFORM_METADATA_RETENTION_DAYS", "7")),
+        observability_interval_seconds=max(1, int(os.environ.get("OBJECT_PLATFORM_OBSERVABILITY_INTERVAL_SECONDS", "60"))),
+        monitored_services=tuple(name.strip() for name in os.environ.get("OBJECT_PLATFORM_MONITORED_SERVICES", "").split(",")
+                                 if name.strip()),
+        alert_webhook_url=os.environ.get("OBJECT_PLATFORM_ALERT_WEBHOOK_URL", "").strip(),
+        archive_import_id=os.environ.get("OBJECT_PLATFORM_ARCHIVE_IMPORT_ID", ""),
     )

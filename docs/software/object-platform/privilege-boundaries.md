@@ -1,6 +1,7 @@
 # Privilege Boundaries
 
-The platform assumes least-privilege service identities.
+This describes the target for multi-server deployments. The current single-host
+profile uses shared infrastructure credentials on a private Podman bridge.
 
 ## Trust Model
 
@@ -18,7 +19,7 @@ The platform assumes least-privilege service identities.
 | `decoder-workers` | read | none | no |
 | `materializer-workers` | read | optional write to `goes-dashboard` | no |
 | `catalog-api` | read | read | no |
-| `dashboard-api` | read | read `goes-dashboard` | no |
+| `dashboard-api` | read | read project assets served by the archive | no |
 | `timelapse-worker` | read | write `goes-timelapse` | no |
 | `alerts-worker` | read | write `goes-alerts` | no |
 | `analysis-worker` | read | write `goes-analysis` | no |

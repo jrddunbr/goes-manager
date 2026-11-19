@@ -557,7 +557,9 @@
           <div class="eyebrow">EMWIN last {{ state.hours }} hours</div>
           <h1>Station map and recent bulletin view</h1>
           <p class="subtitle">Hover a marker for the location code. Click it for recent product details tied to that station.</p>
-          <p class="meta">Source root: <code>{{ state.root }}</code> · <a href="/images">Open image dashboard</a></p>
+          <nav class="meta" aria-label="Platform">
+            <a href="{{ platform_url(18090) }}">Home</a> · <a href="{{ url_for('images') }}">Open image dashboard</a>
+          </nav>
         </div>
 
         <div class="stats">
@@ -608,6 +610,11 @@
           <datalist id="station-options"></datalist>
         </div>
 
+        <div class="feed-controls">
+          <button class="sort-button" type="button" id="feed-previous" disabled>Previous</button>
+          <button class="sort-button" type="button" id="feed-next" disabled>Next</button>
+          <span class="meta" id="feed-status" role="status"></span>
+        </div>
         <div class="feed" id="feed"></div>
       </aside>
     </div>
@@ -626,6 +633,12 @@
       const typeFilter = document.getElementById("type-filter");
       const stationFilter = document.getElementById("station-filter");
       const stationOptions = document.getElementById("station-options");
+      const previousPage = document.getElementById("feed-previous");
+      const nextPage = document.getElementById("feed-next");
+      const feedStatus = document.getElementById("feed-status");
+      let feedRequest;
+      let pageOffset = 0;
+      let pageSize = 25;
       const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({
         "&": "&amp;",
         "<": "&lt;",
@@ -733,27 +746,31 @@
         `;
       };
 
-      const renderProducts = (sortKey) => {
-        const selectedType = typeFilter.value;
-        const selectedStation = stationFilter.value.trim().toUpperCase();
-        const products = state.products.filter((product) => {
-          if (selectedType && product.product_type !== selectedType) {
-            return false;
-          }
-          if (selectedStation) {
-            const stationCandidates = [...(product.station_codes || []), product.originator].filter(Boolean).map((item) => String(item).toUpperCase());
-            if (!stationCandidates.includes(selectedStation)) {
-              return false;
-            }
-          }
-          return true;
-        });
-        products.sort((left, right) => {
-          if (sortKey === "oldest") {
-            return new Date(left.receipt_time) - new Date(right.receipt_time);
-          }
-          return right.receipt_time.localeCompare(left.receipt_time);
-        });
+      const renderProducts = async (sortKey, offset = 0, target = "") => {
+        feedRequest?.abort();
+        const request = new AbortController();
+        feedRequest = request;
+        const params = new URLSearchParams({sort: sortKey, offset, target,
+          type: typeFilter.value, station: stationFilter.value});
+        feedStatus.textContent = "Loading bulletins…";
+        previousPage.disabled = nextPage.disabled = true;
+        let page;
+        try {
+          const response = await fetch(`{{ url_for('api_feed') }}?${params}`, {signal: request.signal});
+          if (!response.ok) throw new Error("Feed unavailable");
+          page = await response.json();
+        } catch (error) {
+          if (feedRequest === request) feedStatus.textContent = "Could not load bulletins.";
+          return;
+        }
+        if (feedRequest !== request) return;
+        const products = page.products;
+        pageOffset = page.offset;
+        pageSize = page.page_size;
+        previousPage.disabled = pageOffset === 0;
+        nextPage.disabled = pageOffset + pageSize >= page.total;
+        feedStatus.textContent = page.total
+          ? `${pageOffset + 1}–${pageOffset + products.length} of ${page.total}` : "No matching bulletins.";
 
         feed.innerHTML = products.map((product) => {
           const displayTitle = product.title === product.awips_id
@@ -809,6 +826,7 @@
             </article>
           `;
         }).join("");
+        if (target) focusFeedEntry(target);
       };
 
       const renderLeafletMap = () => {
@@ -932,12 +950,14 @@
           renderProducts(button.dataset.sort || "newest");
         });
       });
-      const allTypes = [...new Set(state.products.map((product) => product.product_type))].sort();
+      const allTypes = state.product_types;
       typeFilter.innerHTML = `<option value="">All types</option>${allTypes.map((type) => `<option value="${escapeHtml(type)}">${escapeHtml(type)}</option>`).join("")}`;
       const allStations = [...new Set(state.stations.map((station) => station.code))].sort();
       stationOptions.innerHTML = allStations.map((code) => `<option value="${escapeHtml(code)}"></option>`).join("");
       typeFilter.addEventListener("change", () => renderProducts(currentSort()));
       stationFilter.addEventListener("input", () => renderProducts(currentSort()));
+      previousPage.addEventListener("click", () => renderProducts(currentSort(), pageOffset - pageSize));
+      nextPage.addEventListener("click", () => renderProducts(currentSort(), pageOffset + pageSize));
 
       document.addEventListener("click", (event) => {
         const link = event.target.closest("[data-feed-id]");
@@ -945,7 +965,12 @@
           return;
         }
         event.preventDefault();
-        focusFeedEntry(link.dataset.feedId);
+        if (document.getElementById(link.dataset.feedId)) {
+          focusFeedEntry(link.dataset.feedId);
+        } else {
+          typeFilter.value = stationFilter.value = "";
+          renderProducts(currentSort(), 0, link.dataset.feedId);
+        }
       });
 
       if (window.L) {

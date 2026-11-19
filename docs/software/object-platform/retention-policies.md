@@ -44,7 +44,7 @@ Recommended defaults:
 
 | Document type | Retention posture |
 | --- | --- |
-| `raw_product` | retain slightly longer than blob expiry for reconciliation |
+| `raw_product` | retain slightly longer than blob expiry, then keep a compact `raw_product_tombstone` |
 | `decoded_product` | retain same as or slightly longer than `raw_product` |
 | `station_view` | disposable; rebuild instead of long-term retention |
 | `derived_asset` | retain by project-specific policy |

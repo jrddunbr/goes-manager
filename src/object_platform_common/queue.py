@@ -16,7 +16,11 @@ PRIMARY_QUEUE_NAMES = [
     "decode-jobs",
     "materialize-jobs",
     "derivative-jobs",
+    "alerts-jobs",
+    "analysis-jobs",
+    "timelapse-jobs",
     "retention-jobs",
+    "metadata-retention-jobs",
     "reconcile-jobs",
     "replay-jobs",
 ]
@@ -32,13 +36,12 @@ QUEUE_NAMES = {
     "decoder-worker": "decode-jobs",
     "materializer-worker": "materialize-jobs",
     "retention-controller": "retention-jobs",
-    "metadata-retention-controller": "retention-jobs",
+    "metadata-retention-controller": "metadata-retention-jobs",
     "reconciler": "reconcile-jobs",
     "backfill-runner": "replay-jobs",
-    "observability-agent": "reconcile-jobs",
-    "alerts-worker": "derivative-jobs",
-    "timelapse-worker": "derivative-jobs",
-    "analysis-worker": "derivative-jobs",
+    "alerts-worker": "alerts-jobs",
+    "timelapse-worker": "timelapse-jobs",
+    "analysis-worker": "analysis-jobs",
 }
 
 
@@ -91,6 +94,18 @@ class RabbitQueueClient:
         if last_error is not None:
             raise last_error
         return pika.BlockingConnection(pika.URLParameters(self.url))
+
+    def queue_counts(self) -> dict[str, dict[str, int]]:
+        connection = self._connect()
+        try:
+            channel = connection.channel()
+            counts = {}
+            for queue in [*PRIMARY_QUEUE_NAMES, *(f"{name}.retry" for name in PRIMARY_QUEUE_NAMES), "dead-letter"]:
+                info = channel.queue_declare(queue=queue, passive=True).method
+                counts[queue] = {"ready": info.message_count, "consumers": info.consumer_count}
+            return counts
+        finally:
+            connection.close()
 
     def declare_standard_queues(self) -> None:
         import pika

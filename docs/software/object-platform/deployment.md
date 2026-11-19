@@ -3,10 +3,68 @@
 This deployment targets **64-bit Raspberry Pi OS / Debian 12 with Podman 4.3.1**,
 an SSD, and Python 3.11+ on the host for the deployment script. Application
 packages and containers target Python 3.14; the Pi's OS Python can remain unchanged.
-Arch with newer Podman can run the same deployment for testing. Install `podman` and `podman-compose` (not Docker Compose). The script
+Arch with newer Podman can run the same deployment for testing. Install Podman and **podman-compose 1.6.0** (not Docker Compose). Older distro
+providers may lack `--in-pod`, profiles, explicit environment files, or `config`.
+The deployment checks these capabilities before scanning the source tree. The script
 uses explicit health polling rather than newer Compose `up --wait` features.
 Rootless Podman must work for the account that owns the deployment; check
 `podman info` before starting. All image names include their registry.
+
+## Compose provider on Debian 12
+
+Podman 4.3.1 can stay installed. If the distribution's `podman-compose` lacks the
+required options, install the upstream 1.6.0 single-file provider as the deployment
+user. Its Python dependencies, `python3-yaml` and `python3-dotenv`, are normally
+installed by the distro's `podman-compose` package.
+
+```bash
+mkdir -p ~/.local/bin
+curl -fL https://raw.githubusercontent.com/containers/podman-compose/v1.6.0/podman_compose.py \
+  -o /tmp/podman-compose-1.6.0
+install -m 0755 /tmp/podman-compose-1.6.0 ~/.local/bin/podman-compose
+~/.local/bin/podman-compose --version
+```
+
+Select this provider explicitly when deploying:
+
+```bash
+python3 scripts/deploy_object_platform.py \
+  --compose-provider "$HOME/.local/bin/podman-compose" \
+  --source /var/satellite/satellite_raw \
+  --data-dir /var/satellite/goes-platform
+```
+
+The generated boot unit records the provider's absolute path. The upstream 1.x
+provider supports Podman 3.4+; replacing the distro provider does not require
+upgrading the container engine or the host Python.
+
+## Deployment account and source permissions
+
+Use a dedicated login account such as `goes` for rootless Podman. It should own
+`/opt/goes-manager` and the platform storage directory. Keep SatDump and its
+existing files under the `satdump` account; add the deployment account to the
+`satdump` group if necessary. Log in again after changing group membership.
+
+Source-reading services preserve supplementary groups with
+`group_add: ["keep-groups"]`. This requires the `crun` OCI runtime, supported by
+Podman 4.3.1. Group membership grants access only where the directory traversal
+and file read permissions allow it; the source bind mounts remain read-only.
+Use `id` and `podman info` to verify membership, rootless mappings, and runtime.
+An existing successful rootless mapping in `podman info` confirms subordinate
+UID/GID configuration. `grep '^goes:' /etc/subuid /etc/subgid` can inspect the
+entries without requiring ripgrep.
+
+Enable lingering for the deployment account so its user service survives logout:
+
+```bash
+sudo loginctl enable-linger goes
+```
+
+Before pulling images, check Podman's `graphDriverName` and `graphRoot`. Put
+container image storage on the SSD as well as application data. For a fresh
+account using `vfs`, consider `overlay` with `fuse-overlayfs` after checking the
+SSD filesystem and the existing `~/.config/containers/storage.conf`. Do not reset
+or delete an existing container store as part of deployment.
 
 ## Storage layout
 
@@ -57,6 +115,12 @@ python3 scripts/deploy_object_platform.py \
   --plan
 ```
 
+Preflight first counts files and sums their sizes without reading file contents.
+On a large archive this can take several minutes. It prints progress every two
+seconds while scanning entries; a single slow filesystem operation can delay an
+update. Permission errors stop preflight instead of silently undercounting data.
+Ctrl+C cancels the plan without modifying deployment state.
+
 The initial space estimate is source bytes plus 15% and 1 GiB of headroom. Metadata,
 container images, and ongoing arrivals need additional space. Original files and
 object copies coexist throughout migration. Container image storage follows
@@ -71,48 +135,127 @@ python3 scripts/deploy_object_platform.py \
   --data-dir /mnt/ssd/goes-platform
 ```
 
+If you've already checked SSD capacity, add `--skip-scan` to skip the preflight
+file count and space estimate. The deployment still shows free space and checks
+the SSD mount. The importer walks the source tree as it imports files.
+
 The script:
 
 1. Checks paths, mount, available space, and required commands; takes a deployment lock.
 2. Creates private `.env.object-platform` credentials once and preserves them on reruns.
-3. Pulls infrastructure images and saves registry digests; builds the application
-   image using pinned runtime dependencies.
+3. Pulls images when resolving tags or restoring missing digests. Subsequent
+   deployments reuse available pinned images. Builds one application
+   image for all services. Podman caches ffmpeg, the pinned Python dependencies,
+   and the build backend independently of application source changes.
 4. Stops existing platform workers and controllers, starts the three stores,
    waits for health, and bootstraps databases, buckets, queue topology, and count views.
-5. Imports files sequentially, records catalog metadata, reads each object back
-   and checks its SHA-256 and size, then decodes supported EMWIN text and builds projections.
-6. Starts live ingest, APIs, reconciliation, replay, and the existing filesystem dashboard.
+5. Uploads files with three workers by default, reusing connections to RustFS and
+   CouchDB. After a successful upload of an unchanged source file, one bulk write
+   commits its raw catalog record, source signature, and SHA-256. Historical decoding
+   is available through replay. The periodic reconciler checks stored bytes separately.
+6. Starts live ingest, decoding, project workers, reconciliation, replay, and observability.
+   Starts the object-backed archive and the existing filesystem dashboard.
    Writes a boot service for installation below.
 
 Run this from a persistent terminal such as `tmux` for a large migration. Quiesce
 legacy retention jobs during the import so they do not move or remove originals.
-SatDump can continue writing; files changed during import fail verification and
-are retried on the next run. For a clean complete archive report, pause source
+SatDump can continue writing. Files changed during import are retried on the
+next run. For a clean complete archive report, pause source
 writes during the final pass.
 
 A failed import exits nonzero and leaves workers stopped with deletion disabled.
-Fix the reported errors and rerun the same command. Already-indexed objects are
-not uploaded again; every file is verified again. `migration/latest.json` contains
-counts and bytes, and `latest.errors.jsonl` lists per-file errors. A successful
-migration has `complete: true`, `failed: 0`, and `verified == files`. These reports describe the
-files observed in that pass, not a filesystem snapshot. Source files are never
-removed. Objects previously deleted by explicit retention require an intentional
-restore policy; the importer does not silently resurrect them.
+Fix the reported errors and rerun the same command. An unchanged file with a final
+checksum and matching source signature in CouchDB is reused without reading its
+contents or contacting RustFS. `migration/latest.json` records file and byte counts.
+`imported` includes new catalog commits and `reused` records. `skipped_retention`
+counts files protected from reimport by an existing deletion decision.
+`latest.errors.jsonl` lists per-file errors. A successful run has `complete: true`,
+`failed: 0`, and `imported + skipped_retention == files`. The report covers the
+files observed in that pass. Source originals are retained.
 
-`--skip-migration` starts live ingest without the verified archive pass. It still
+`--skip-migration` starts live ingest without importing the archive. It still
 scans existing source files. Use the default migration for initial deployment.
 The lock prevents two deployment scripts for the same data directory from running
 at once; run only one platform stack against each source/store pair.
 
+To browse the growing archive while a long backfill runs, use
+`--detach-migration`. Run this as `goes` from the application directory:
+
+```bash
+python3 scripts/deploy_object_platform.py \
+  --compose-provider "$HOME/.local/bin/podman-compose" \
+  --source /var/satellite/satellite_raw --data-dir /var/satellite/goes-platform \
+  --detach-migration
+podman logs -f goes-object-platform_migration_1
+```
+
+The script exits after the dashboards are ready and Podman starts the import
+container. Live ingest, reconciliation, and the other writers wait for a
+completion record in CouchDB and then start automatically. The gate prevents
+writers from competing to update the same source object and catalog record.
+SatDump can continue collecting files. Historical imports defer decoding and alert
+generation. Use a historical decode replay if you want parsed products.
+Use `podman logs` to inspect failures and `migration/latest.json` to check progress.
+To stop the import, run `podman stop --time 15 goes-object-platform_migration_1`.
+The importer stops taking new uploads and attempts to commit the successful
+in-flight work before Podman's 15-second grace period expires. A second run reuses
+committed records and retries any remaining uploads. An interrupted import leaves
+the writer gate closed.
+
+## Large archives
+
+Watcher state is stored in each catalog record's `filesystem` field in CouchDB.
+The watcher prefetches at most 250 records at a time, compares filesystem signatures,
+and writes checkpoints in checked `_bulk_docs` batches. New files require two
+stable observations before publication. Queued work is recorded only after broker
+confirmation. Failed or uncommitted checkpoints are safe to retry. Migration writes
+the completion checksum and source signature with the same catalog record, so live
+startup can recognize unchanged files without rehashing them.
+
+Reconciliation visits at most `OBJECT_PLATFORM_RECONCILE_BATCH_SIZE` catalog records
+and up to 500 source objects per pass, advancing key cursors in CouchDB's `control`
+database. The default interval is 60 seconds, separately from retention. This bounds
+work per pass; a complete sweep of millions of objects can still take days. Normal
+processing uses the job queues. The reconciler streams each eligible raw object
+it visits and compares its size and SHA-256 against the catalog. It logs mismatches
+and reports counts and the last failure in the observability snapshot. Corrupt
+objects are reported for review. Existing missing-object repair still applies.
+
+Import time depends on per-file throughput as well as archive size. Keep the session
+running in `tmux` and monitor migration progress and SSD space. If needed, set
+`OBJECT_PLATFORM_MIGRATION_WORKERS` in `.env.object-platform` before running the
+deployment again. The worker count caps simultaneous uploads. Use a lower count
+if previews or downloads need more headroom. Each batch queues at most 100 source
+entries, and workers take the next file as soon as they finish. Each active worker
+buffers at most 1 MiB for small uploads. Large objects are streamed. The preflight space
+estimate is headroom, not a measured guarantee for object-store and database overhead.
+Originals remain untouched, and automatic deletion stays disabled by default.
+
 ## Access and single-host privileges
 
-The web dashboard is `http://127.0.0.1:18094`. It reads the same `/ingest` source
-root as the uploader, preserving the existing browser UI during migration.
-`http://127.0.0.1:18090/api/summary` exposes the new object-platform JSON summary.
-They are separate interfaces; the old UI still requires the source filesystem.
+On the Pi's cgroup v2 host, the Podman services use CPU weight 79 compared with
+the host default of 100. This gives them a smaller share relative to sibling
+cgroups during contention. For a systemd-managed `satdump.service`, set `Nice=-3`
+and `CPUWeight=120` under `[Service]` in a system drop-in. `Nice` takes effect the
+next time SatDump starts.
 
-Use `--dashboard-bind 0.0.0.0` to expose these interfaces to your LAN. They do not
-implement user authentication. Use the existing reverse proxy for public access.
+Open the GOES Platform home at `http://<pi-lan-ip>:18090/` for links to the
+dashboards, health snapshot, and metrics. Open the GOES Archive at
+`http://<pi-lan-ip>:18090/archive` to browse cataloged raw products
+and derivatives. The archive queries CouchDB through `catalog-api` and streams
+file previews and downloads from RustFS. The app creates its catalog index on
+first use for existing deployments. Building that index can take time on a
+large archive. The JSON summary is at `http://<pi-lan-ip>:18090/api/summary`.
+
+The EMWIN station map and imagery dashboard at `http://<pi-lan-ip>:18094/` continue
+to read `/ingest`. Platform metrics and the latest health snapshot are available
+at `http://<pi-lan-ip>:18095/metrics` and `http://<pi-lan-ip>:18095/snapshot`.
+
+For new deployments the dashboards and observability agent listen on all IPv4 interfaces, so the
+deployment prints URLs with the host's detected addresses. Existing deployments
+keep the saved bind address. Use `--dashboard-bind 127.0.0.1` if nginx is the only
+client, or supply a specific LAN address to bind to that interface. Use an
+authenticated reverse proxy for public access.
 
 All services share one private bridge network and the same installation credentials
 inside this single-host trust boundary. RustFS (`9000`), CouchDB (`5984`), and
@@ -143,11 +286,22 @@ are respected. Customize `retention_profile` documents in CouchDB's `control`
 database before new uploads; existing object deadlines are retained. Profile
 seeding preserves operator edits.
 
-Reconciliation and replay execute real recovery work. Alerts, timelapse, analysis,
-and the separate observability agent remain planned extensions: they are absent
-from this deployment and fail explicitly if invoked. They do not consume and
-acknowledge jobs while pretending to create outputs. The synthetic seeder is only
-in the `development` profile and writes to a separate test-data directory.
+Live ingest decodes EMWIN text, image headers, and SatDump CBOR metadata. It
+generates structured packages for recognized weather alert bulletins and RGB
+statistics for imagery. New GOES false-color map frames request a six-hour MP4
+for their scene and band at the previous hourly boundary. Workers save
+derivatives in their project buckets with catalog lineage and a 30-day retention
+policy. The archive links each derivative to its source products.
+
+Set `OBJECT_PLATFORM_ALERT_WEBHOOK_URL` in `.env.object-platform` to publish
+newly ingested alert packages to an HTTP receiver. Delivery retries use the
+same `Idempotency-Key`, and successful deliveries are recorded in CouchDB.
+Historical replays and repairs produce archive packages without sending them.
+
+Bulk import decodes EMWIN text inline. Imagery and CBOR metadata can be decoded
+after import using replay. Importing an archive does not enqueue derivatives
+for the full archive. The synthetic seeder is available in the `development`
+profile and writes to a separate test-data directory.
 
 ## Start at boot
 
@@ -177,6 +331,23 @@ podman-compose --in-pod false --env-file .env.object-platform -p goes-object-pla
 podman-compose --in-pod false --env-file .env.object-platform -p goes-object-platform \
   -f compose.object-platform.yml logs --tail 100
 ```
+
+Use the replay worker to schedule historical work. `ingest`, `decode`,
+`materialize`, `alerts`, and `analysis` accept `--raw-product-id`, `--family`,
+`--start`, and `--end`. Dates require a timezone and `--end` is exclusive.
+For example, request a six-hour timelapse before 12:00 UTC:
+
+```bash
+podman-compose --in-pod false --env-file .env.object-platform -p goes-object-platform \
+  -f compose.object-platform.yml exec -T backfill-runner \
+  python -m object_platform_backfill_runner timelapse \
+  --sequence 'IMAGES/GOES-19/Mesoscale 1/abi_rgb_ABI_False_Color_map.png' \
+  --end '2026-06-02T12:00:00Z' --hours 6 --format mp4
+```
+
+The sequence is the stored object path without the SatDump timestamp directory
+and, for numbered bands, without the timestamp in the filename. Timelapses need
+at least two indexed frames. Replay also supports `webm` and `gif` output.
 
 Stop the generated systemd service, or use the same Compose command with `stop`,
 to return to the original filesystem services. Do not delete store directories

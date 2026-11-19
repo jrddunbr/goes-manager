@@ -19,8 +19,10 @@ to the dead-letter exchange. The deployment sets a 256 MiB limit per queue with
 `reject-publish`, so an overflowing queue applies backpressure rather than silently
 evicting old jobs. Document state plus reconciliation repairs missed follow-up work.
 
-The derivative queues are reserved for future extensions; no placeholder consumers
-are deployed. The remaining sections describe the broader architecture and goals.
+Alerts, analysis, and timelapses use dedicated queues so delivery reaches the
+matching worker. The backfill runner also routes messages with a `project`
+field from `derivative-jobs`. Reconciliation and both retention controllers
+accept queued work as well as scheduled scans.
 
 ## Purpose
 
@@ -53,9 +55,12 @@ Alternative brokers could be used later, but they would need to preserve the sam
 | `ingest-jobs` | canonical source ingest | source path, manifest id, trace id |
 | `decode-jobs` | decode supported products | `raw_product_id`, decoder family |
 | `materialize-jobs` | rebuild projections | source doc ids, projection family |
-| `derivative-jobs` | create project outputs | project name, lineage ids, template |
+| `alerts-jobs` | package recognized EMWIN alert bulletins | raw product ID, source version |
+| `analysis-jobs` | generate image statistics | raw product ID, source version |
+| `timelapse-jobs` | encode a window of cataloged imagery | sequence, window end, hours, format |
 | `reconcile-jobs` | state consistency checks | scope, object/doc refs |
-| `retention-jobs` | lifecycle reconciliation | retention profile, target refs |
+| `retention-jobs` | scan for expired raw and derived blobs | scan request |
+| `metadata-retention-jobs` | compact raw records and purge expired metadata | scan request |
 | `replay-jobs` | historical reprocessing | replay class, selector |
 | `dead-letter` | failed work | original envelope + failure context |
 
@@ -116,7 +121,7 @@ Suggested implementation:
 - retry queue with TTL
 - dead-letter exchange
 
-The scaffold implements this with:
+The platform implements this with:
 
 - `<queue>` as the primary durable queue
 - `<queue>.retry` as the delayed retry queue

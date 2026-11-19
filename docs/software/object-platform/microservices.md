@@ -17,15 +17,15 @@ Each microservice runs in its own container. Services communicate through:
 | `decoder-workers` | Parse EMWIN text, CBOR, imagery metadata, and normalized extracts. | queue, CouchDB `raw_product`, RustFS `goes-source` | CouchDB `decoded_product`, queue | Versioned decoder families. |
 | `materializer-workers` | Build disposable projections for dashboards, alerts, and catalog views. | queue, CouchDB `raw_product`/`decoded_product` | CouchDB projections, queue | Rebuildable at any time. |
 | `catalog-api` | Stable internal API for product lookup, lineage, and object resolution. | CouchDB, RustFS | HTTP API | Shields consumers from raw document details. |
-| `dashboard-api` | Browser-facing dashboard backend. | `catalog-api`, RustFS | optional dashboard bucket assets | Read-mostly service. |
-| `timelapse-worker` | Build timelapse derivatives from source imagery. | queue, `catalog-api`, RustFS `goes-source` | RustFS `goes-timelapse`, CouchDB project docs | Queue-driven and replay-safe. |
-| `alerts-worker` | Produce alert packages, summaries, notifications, and event bundles. | queue, `catalog-api`, decoded docs | RustFS `goes-alerts`, CouchDB project docs, webhooks | Writes enriched operational outputs. |
-| `analysis-worker` | Generate experimental or analytical derivative products. | queue, `catalog-api`, RustFS `goes-source` | RustFS `goes-analysis`, CouchDB project docs | Lower trust tier than core services. |
+| `dashboard-api` | Browser archive, product details, previews, and downloads. | `catalog-api`, RustFS | HTTP responses | Serves the JSON summary under `/api/summary`. |
+| `timelapse-worker` | Encode MP4, WebM, or GIF from a dated imagery sequence. | queue, CouchDB catalog, RustFS `goes-source` | RustFS `goes-timelapse`, CouchDB project docs | Queue-driven and replay-safe. |
+| `alerts-worker` | Package recognized EMWIN alert bulletins and their VTEC events. | queue, decoded docs, RustFS `goes-source` | RustFS `goes-alerts`, CouchDB project docs, optional webhook | Preserves the original bulletin in the package. |
+| `analysis-worker` | Calculate image dimensions and RGB channel statistics. | queue, CouchDB catalog, RustFS `goes-source` | RustFS `goes-analysis`, CouchDB project docs | Can replay any cataloged GOES or EMWIN graphic. |
 | `retention-controller` | Manage object lifecycle profiles and policy reconciliation. | CouchDB policy docs, RustFS lifecycle state | RustFS lifecycle config, CouchDB retention state | Blob lifecycle control. |
 | `metadata-retention-controller` | Expire/tombstone metadata and disposable projections. | CouchDB docs | CouchDB tombstones/audit docs | Metadata lifecycle control. |
 | `reconciler` | Detect and repair drift between RustFS objects, CouchDB docs, and queue outcomes. | RustFS, CouchDB, queue | CouchDB repair docs, queue | Core integrity service. |
 | `backfill-runner` | Re-enqueue ingest, decode, projection, or derivative jobs for historical data. | CouchDB, RustFS, queue | queue, audit docs | Explicit replay path. |
-| `observability-agent` | Emit metrics, consistency summaries, and service health state. | service health endpoints, CouchDB, queue, RustFS | metrics backend, CouchDB health docs, alerts | Platform health, not just SatDump logs. |
+| `observability-agent` | Publish metrics, reconciliation summaries, and service health state. | service health endpoints, CouchDB, queue, RustFS | `/metrics`, `/snapshot`, CouchDB health doc | Port `18095` uses the dashboard bind address. |
 
 ## Queue Topics / Streams
 
@@ -36,9 +36,10 @@ The execution plane should provide at least these RabbitMQ queues and dead-lette
 | `ingest-jobs` | `ingest-watcher`, `backfill-runner` | `ingest-uploader` |
 | `decode-jobs` | `ingest-uploader`, `backfill-runner` | `decoder-workers` |
 | `materialize-jobs` | `decoder-workers`, `backfill-runner` | `materializer-workers` |
-| `derivative-jobs` | `materializer-workers`, `backfill-runner` | `timelapse-worker`, `alerts-worker`, `analysis-worker` |
-| `retention-jobs` | `retention-controller`, `metadata-retention-controller` | control-plane workers |
-| `reconcile-jobs` | `observability-agent`, `retention-controller`, `backfill-runner` | `reconciler` |
+| `alerts-jobs` | `decoder-worker`, `reconciler`, `backfill-runner` | `alerts-worker` |
+| `analysis-jobs`, `timelapse-jobs` | `ingest-uploader`, `reconciler`, `backfill-runner` | The corresponding project worker |
+| `retention-jobs`, `metadata-retention-jobs` | operator | The corresponding retention controller |
+| `reconcile-jobs` | `backfill-runner` | `reconciler` |
 | `dead-letter` | any worker | operator review / replay |
 
 ## Service Contracts

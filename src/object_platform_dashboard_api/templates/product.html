@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ item.title or item.name }} | GOES Archive</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.55 system-ui, sans-serif; background: #101b26; color: #edf4fa; }
+    body { margin: 0; }
+    main { max-width: 62rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); overflow-wrap: anywhere; }
+    h1 { font-size: clamp(1.75rem, 5vw, 2.75rem); line-height: 1.15; margin-block: 1.25rem .5rem; }
+    a { color: #aee9de; text-underline-offset: .18em; }
+    :focus-visible { outline: 2px solid #f7cf7a; outline-offset: 3px; }
+    img, video { display: block; max-width: 100%; max-height: 70vh; object-fit: contain; background: #162632; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: .5rem 1rem; }
+    dt { color: #adbecd; }
+    dd { margin: 0; }
+    pre { padding: 1rem; background: #162632; overflow: auto; }
+  </style>
+</head>
+<body>
+<main>
+  <nav aria-label="Platform">
+    <a href="{{ url_for('home') }}">Home</a> · <a href="{{ url_for('index', family=item.family or '') }}">Back to archive</a>
+  </nav>
+  <h1>{{ item.title or item.name }}</h1>
+  {% if item.summary %}<p>{{ item.summary }}</p>{% endif %}
+  <p><a href="{{ url_for('file', doc_id=item.id) }}">Download file</a>
+  {% if preview == 'text/plain' %} · <a href="{{ url_for('file', doc_id=item.id, preview=1) }}">Read file</a>{% endif %}</p>
+  {% if preview.startswith('image/') %}
+    <img src="{{ url_for('file', doc_id=item.id, preview=1) }}" alt="{{ item.title or item.name }}">
+  {% elif preview.startswith('video/') %}
+    <video controls preload="metadata" src="{{ url_for('file', doc_id=item.id, preview=1) }}"></video>
+  {% endif %}
+  <dl>
+    <dt>File</dt><dd>{{ item.path }}</dd>
+    {% if item.time %}<dt>Source time</dt><dd><time datetime="{{ item.time }}">{{ item.time }}</time></dd>{% endif %}
+    {% if item.size is number %}<dt>Size</dt><dd>{{ '{:,}'.format(item.size) }} B</dd>{% endif %}
+    {% if item.product_type %}<dt>Type</dt><dd>{{ item.product_type }}</dd>{% endif %}
+    {% if item.awips_id %}<dt>AWIPS ID</dt><dd>{{ item.awips_id }}</dd>{% endif %}
+    {% if item.station_codes %}<dt>Stations</dt><dd>{{ item.station_codes | join(', ') }}</dd>{% endif %}
+  </dl>
+  {% if item.metadata %}<h2>Metadata</h2><pre>{{ item.metadata | tojson(indent=2) }}</pre>{% endif %}
+  {% if item.sources %}
+    <h2>Source products</h2>
+    <ul>{% for source in item.sources %}<li><a href="{{ url_for('detail', doc_id=source) }}">{{ source.removeprefix('raw:') }}</a></li>{% endfor %}</ul>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -1,7 +1,8 @@
-# Runtime versions validated with Python 3.14 in the Podman application image.
+# Runtime versions and the application build backend for the Podman image.
 blinker==1.9.0
 boto3==1.44.5
 botocore==1.44.5
+cbor2==6.3.0
 certifi==2026.10.23
 charset-normalizer==3.5.2
 click==8.5.1
@@ -16,6 +17,7 @@ pillow==13.0.0
 python-dateutil==2.9.0.post0
 requests==2.34.2
 s3transfer==0.19.3
+setuptools==80.9.0
 six==1.17.0
 urllib3==2.8.0
 Werkzeug==3.1.9

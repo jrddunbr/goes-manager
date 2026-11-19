@@ -8,10 +8,16 @@ processing uses confirmed RabbitMQ publishing and durable document state to reco
 missing follow-up jobs. Reconciliation retries incomplete decode/projection work and
 restores missing objects from the source when available, and recovers catalog records
 for source-bucket objects left behind by interrupted uploads. It does not recover SatDump
-data that never arrived. Object/metadata scans paginate instead of stopping at 10,000.
+data that never arrived. Object/metadata scans paginate instead of stopping at 10,000. Reconciliation also
+uses bounded passes with durable key cursors in CouchDB. Filesystem signatures and
+verified-import receipts live on catalog records, read in batches of at most 250,
+so watcher memory does not grow with the total archive size.
 
-The sections below describe both current contracts and future operational goals.
-Planned derivative and dedicated observability services are not deployed.
+The derivative workers save timelapses, image statistics, and alert packages in
+RustFS. Observability writes the latest health snapshot in CouchDB and exposes
+Prometheus metrics for dependency health, queues, catalog counts, and the last
+successful reconciliation. The sections below cover the deployed contracts and
+broader operational goals.
 
 ## Idempotency
 
@@ -61,6 +67,10 @@ Handled primarily by:
 Handled by:
 
 - `metadata-retention-controller`
+
+After raw metadata expires, a compact catalog tombstone preserves the file
+fingerprint and deletion state. Live ingest uses that record to avoid restoring
+an expired copy from an original still on disk.
 
 It must distinguish:
 

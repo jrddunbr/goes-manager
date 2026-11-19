@@ -1,8 +1,13 @@
 from pathlib import Path
 import io
+from datetime import datetime, timezone
+from dataclasses import replace
+from threading import Event
+from time import monotonic, sleep
 
 from PIL import Image
 
+from goes_dashboard import service
 from goes_dashboard.service import (
     StationLocation,
     extract_station_codes,
@@ -24,6 +29,74 @@ def test_parse_filename_extracts_core_fields():
     assert product.awips_id == "AFDCYSWY"
     assert product.family == "AFD"
     assert product.category == "text"
+
+
+def test_recent_scan_does_not_open_older_emwin_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, 'utc_now', lambda: datetime(2026, 4, 15, tzinfo=timezone.utc))
+    stem = 'A_FXUS65KCYS142355_C_KWIN_{}_410534-2-AFDCYSWY.TXT'
+    recent = tmp_path / stem.format('20260414235559')
+    old = tmp_path / stem.format('20260412235559')
+    recent.touch()
+    old.touch()
+    parse = service.parse_product
+    opened = []
+
+    def record(path, airport_index, root):
+        opened.append(path)
+        return parse(path, airport_index, root)
+
+    monkeypatch.setattr(service, 'parse_product', record)
+    assert len(list(service.iter_recent_products(tmp_path, 24, {}))) == 1
+    assert opened == [recent]
+
+    archive = tmp_path / 'ARCHIVE' / 'WARM' / 'EMWIN'
+    archive.mkdir(parents=True)
+    archived = archive / recent.name
+    recent.rename(archived)
+    recent.touch()
+    opened.clear()
+    assert len(list(service.iter_recent_products(tmp_path, 24, {}, ('ARCHIVE/*/EMWIN',)))) == 1
+    assert opened == [archived]
+
+
+def test_dashboard_routes_share_background_scan(tmp_path, monkeypatch):
+    scanning, release = Event(), Event()
+    scans = []
+    sample = service.parse_filename(Path('A_FXUS65KCYS142355_C_KWIN_20260414235559_410534-2-AFDCYSWY.TXT'))
+
+    def scan(root, hours, scan_patterns):
+        scans.append((root, hours, scan_patterns))
+        scanning.set()
+        assert release.wait(3)
+        return [replace(sample, filename=f'bulletin-{i}.txt') for i in range(31)]
+
+    monkeypatch.setattr(service, 'recent_products', scan)
+    client = service.create_app(tmp_path).test_client()
+    try:
+        response = client.get('/', base_url='http://pi.example:18094')
+        assert response.status_code == 503 and response.headers['Retry-After'] == '3'
+        assert b'Loading recent EMWIN products' in response.data
+        assert b'href="http://pi.example:18090/">Home</a>' in response.data
+        assert scanning.wait(3)
+        assert client.get('/images').status_code == 503
+        assert client.get('/api/radar-composite').status_code == 202
+        assert client.get('/api/feed').status_code == 503
+        assert client.get('/healthz').status_code == 200
+    finally:
+        release.set()
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        if client.get('/api/summary').status_code == 200:
+            break
+        sleep(0.01)
+    page = client.get('/')
+    assert page.status_code == 200 and b'bulletin-0.txt' not in page.data
+    assert client.get('/images').status_code == 200
+    first = client.get('/api/feed').json
+    last = client.get('/api/feed?target=product-bulletin-30-txt').json
+    assert len(first['products']) == 25 and first['total'] == 31
+    assert last['offset'] == 25 and len(last['products']) == 6
+    assert len(scans) == 1
 
 
 def test_parse_lat_lon_centroid_for_warning_polygon():
@@ -112,6 +185,9 @@ def test_parse_product_decodes_sahourly_into_human_readable_summary(tmp_path: Pa
     assert product.title == "Hourly METAR roundup: 1 stations"
     assert "KAXV 150005Z" in product.summary
     assert any(label == "Latest decoded" and "140 deg at 6 kt" in value for label, value in product.detail_sections)
+    sample.unlink()
+    station = next(s for s in service.build_station_summaries([product], airport_index) if s.code == "KAXV")
+    assert "140 deg at 6 kt" in station.weather_summary
 
 
 def test_parse_product_decodes_tafallus_into_forecast_summary(tmp_path: Path):

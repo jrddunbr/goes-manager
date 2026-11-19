@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GOES Archive</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.55 system-ui, sans-serif; background: #101b26; color: #edf4fa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(76rem, 100%); margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+    h1 { font-size: clamp(2rem, 6vw, 3.25rem); line-height: 1.12; margin: 0; letter-spacing: -.045em; }
+    header p, small { color: #adbecd; }
+    header { margin-bottom: 2rem; }
+    form, nav { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+    form { margin-bottom: 1rem; }
+    select, button, nav a { font: inherit; color: inherit; background: #1b3040; border: 1px solid #557084;
+      padding: .45rem .75rem; border-radius: .35rem; }
+    button { cursor: pointer; background: #aee9de; color: #132830; border-color: #aee9de; }
+    a { color: #aee9de; text-underline-offset: .18em; }
+    :focus-visible { outline: 2px solid #f7cf7a; outline-offset: 3px; }
+    .table { overflow-x: auto; border: 1px solid #40596a; border-radius: .55rem; }
+    table { width: 100%; border-collapse: collapse; background: #162632; }
+    th, td { text-align: left; padding: .8rem 1rem; border-bottom: 1px solid #344c5d; }
+    th { font-size: .88rem; color: #adbecd; background: #1b3040; }
+    tr:last-child td { border-bottom: 0; }
+    td:first-child { overflow-wrap: anywhere; min-width: 12rem; }
+    td small { display: block; }
+    td.keep { white-space: nowrap; }
+    nav { margin-top: 1.25rem; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <nav aria-label="Platform"><a href="{{ url_for('home') }}">Home</a></nav>
+    <h1>GOES Archive</h1>
+    <p>Browse and download satellite products and derivatives from object storage.</p>
+  </header>
+  <form method="get" action="{{ url_for('index') }}">
+    <label for="family">Product family</label>
+    <select name="family" id="family">
+      <option value="">All products</option>
+      {% for key, label in families.items() %}
+        <option value="{{ key }}"{% if family == key %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+      {% if family and family not in families %}<option value="{{ family }}" selected>{{ family }}</option>{% endif %}
+    </select>
+    <button type="submit">Filter</button>
+  </form>
+  {% if status == 503 %}
+    <p role="status">The archive is temporarily unavailable.</p>
+  {% elif status == 400 %}
+    <p role="status">This archive link is invalid. <a href="{{ url_for('index') }}">Open the latest products</a>.</p>
+  {% elif page['items'] %}
+    <div class="table" role="region" aria-label="Stored products" tabindex="0">
+      <table>
+        <thead><tr><th scope="col">Product</th><th scope="col">Family</th><th scope="col">Source time</th><th scope="col">Size</th><th scope="col">File</th></tr></thead>
+        <tbody>
+        {% for item in page['items'] %}
+          <tr>
+            <td><strong><a href="{{ url_for('detail', doc_id=item.id) }}">{{ item.title or item.name }}</a></strong><small>{{ item.path }}</small></td>
+            <td>{{ families.get(item.family, item.family) or 'Unclassified' }}</td>
+            <td class="keep">{% if item.time %}<time datetime="{{ item.time }}">{{ item.time[:19] | replace('T', ' ') }} UTC</time>{% else %}—{% endif %}</td>
+            <td class="keep">{% if item.size is number %}{{ '{:,}'.format(item.size) }} B{% else %}—{% endif %}</td>
+            <td class="keep">
+              {% if '.' in item.name and ('.' ~ item.name.rsplit('.', 1)[-1] | lower) in preview_types %}
+              <a href="{{ url_for('file', doc_id=item.id, preview=1) }}" aria-label="View {{ item.name }}">View</a> ·
+              {% endif %}
+              <a href="{{ url_for('file', doc_id=item.id) }}" aria-label="Download {{ item.name }}">Download</a>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p role="status">No stored products found on this page.</p>
+  {% endif %}
+  {% if cursor or page.next_cursor %}
+    <nav aria-label="Archive pages">
+      {% if cursor %}<a href="{{ url_for('index', family=family) }}">Newest products</a>{% endif %}
+      {% if page.next_cursor %}<a href="{{ url_for('index', family=family, cursor=page.next_cursor) }}" rel="next">Older products</a>{% endif %}
+    </nav>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -3,6 +3,8 @@ name: goes-object-platform
 
 x-app: &app
   image: localhost/goes-object-platform:0.1.0
+  # Podman 4.3 on cgroup v2 maps this to CPU weight 79 (host default 100).
+  cpu_shares: 2073
   build:
     context: .
     dockerfile: containers/object-platform/Containerfile
@@ -23,6 +25,9 @@ x-app: &app
 
 x-env: &env
   OBJECT_PLATFORM_INPUT_ROOT: /ingest
+  OBJECT_PLATFORM_ARCHIVE_IMPORT_ID: ${OBJECT_PLATFORM_ARCHIVE_IMPORT_ID:-}
+  OBJECT_PLATFORM_RECONCILE_BATCH_SIZE: ${OBJECT_PLATFORM_RECONCILE_BATCH_SIZE:-500}
+  OBJECT_PLATFORM_RECONCILE_INTERVAL_SECONDS: ${OBJECT_PLATFORM_RECONCILE_INTERVAL_SECONDS:-60}
   OBJECT_PLATFORM_RABBITMQ_URL: amqp://${RABBITMQ_USER:-goes}:${RABBITMQ_PASSWORD:?Run deployment script}@rabbitmq:5672/
   OBJECT_PLATFORM_COUCHDB_URL: http://${COUCHDB_USER:-goes}:${COUCHDB_PASSWORD:?Run deployment script}@couchdb:5984/
   OBJECT_PLATFORM_RUSTFS_ENDPOINT: http://rustfs:9000
@@ -37,6 +42,7 @@ x-env: &env
 
 services:
   rustfs:
+    cpu_shares: 2073
     logging:
       driver: k8s-file
       options:
@@ -61,6 +67,7 @@ services:
       start_period: 30s
 
   couchdb:
+    cpu_shares: 2073
     logging:
       driver: k8s-file
       options:
@@ -83,6 +90,7 @@ services:
       retries: 20
 
   rabbitmq:
+    cpu_shares: 2073
     logging:
       driver: k8s-file
       options:
@@ -117,6 +125,7 @@ services:
 
   ingest-watcher:
     <<: *app
+    group_add: ["keep-groups"]
     command: ["python", "-m", "object_platform_ingest_watcher"]
     environment:
       <<: *env
@@ -127,6 +136,7 @@ services:
 
   ingest-uploader:
     <<: *app
+    group_add: ["keep-groups"]
     command: ["python", "-m", "object_platform_ingest_uploader"]
     environment:
       <<: *env
@@ -151,6 +161,31 @@ services:
       OBJECT_PLATFORM_SERVICE_NAME: materializer-worker
       OBJECT_PLATFORM_ROLE: materializer-worker
 
+  alerts-worker:
+    <<: *app
+    command: ["python", "-m", "object_platform_alerts_worker"]
+    environment:
+      <<: *env
+      OBJECT_PLATFORM_SERVICE_NAME: alerts-worker
+      OBJECT_PLATFORM_ROLE: alerts-worker
+      OBJECT_PLATFORM_ALERT_WEBHOOK_URL: ${OBJECT_PLATFORM_ALERT_WEBHOOK_URL:-}
+
+  analysis-worker:
+    <<: *app
+    command: ["python", "-m", "object_platform_analysis_worker"]
+    environment:
+      <<: *env
+      OBJECT_PLATFORM_SERVICE_NAME: analysis-worker
+      OBJECT_PLATFORM_ROLE: analysis-worker
+
+  timelapse-worker:
+    <<: *app
+    command: ["python", "-m", "object_platform_timelapse_worker"]
+    environment:
+      <<: *env
+      OBJECT_PLATFORM_SERVICE_NAME: timelapse-worker
+      OBJECT_PLATFORM_ROLE: timelapse-worker
+
   catalog-api:
     <<: *app
     command: ["python", "-m", "object_platform_catalog_api"]
@@ -167,7 +202,7 @@ services:
       OBJECT_PLATFORM_SERVICE_NAME: dashboard-api
       OBJECT_PLATFORM_ROLE: dashboard-api
       OBJECT_PLATFORM_CATALOG_API_URL: http://catalog-api:8080
-    ports: ["${OBJECT_PLATFORM_DASHBOARD_BIND:-127.0.0.1}:18090:8080"]
+    ports: ["${OBJECT_PLATFORM_DASHBOARD_BIND:-0.0.0.0}:18090:8080"]
 
   retention-controller:
     <<: *app
@@ -189,6 +224,7 @@ services:
 
   reconciler:
     <<: *app
+    group_add: ["keep-groups"]
     command: ["python", "-m", "object_platform_reconciler"]
     environment:
       <<: *env
@@ -199,6 +235,7 @@ services:
 
   backfill-runner:
     <<: *app
+    group_add: ["keep-groups"]
     command: ["python", "-m", "object_platform_backfill_runner"]
     environment:
       <<: *env
@@ -207,10 +244,23 @@ services:
     volumes:
       - ${OBJECT_PLATFORM_SOURCE_DIR:?Set SatDump source directory}:/ingest:ro
 
+  observability-agent:
+    <<: *app
+    command: ["python", "-m", "object_platform_observability_agent"]
+    environment:
+      <<: *env
+      OBJECT_PLATFORM_SERVICE_NAME: observability-agent
+      OBJECT_PLATFORM_ROLE: observability-agent
+      OBJECT_PLATFORM_OBSERVABILITY_INTERVAL_SECONDS: ${OBJECT_PLATFORM_OBSERVABILITY_INTERVAL_SECONDS:-60}
+      OBJECT_PLATFORM_MONITORED_SERVICES: ingest-watcher,ingest-uploader,decoder-worker,materializer-worker,alerts-worker,analysis-worker,timelapse-worker,catalog-api,dashboard-api,reconciler,backfill-runner
+    ports: ["${OBJECT_PLATFORM_DASHBOARD_BIND:-0.0.0.0}:18095:8080"]
+
   migration:
     <<: *app
-    command: ["python", "-m", "object_platform_migration"]
+    group_add: ["keep-groups"]
+    command: ["python", "-m", "object_platform_migration", "--release-writers"]
     restart: "no"
+    stop_grace_period: 15s
     healthcheck:
       disable: true
     profiles: ["tools"]
@@ -218,6 +268,7 @@ services:
       <<: *env
       OBJECT_PLATFORM_SERVICE_NAME: migration
       OBJECT_PLATFORM_ROLE: migration
+      OBJECT_PLATFORM_MIGRATION_WORKERS: ${OBJECT_PLATFORM_MIGRATION_WORKERS:-3}
     volumes:
       - ${OBJECT_PLATFORM_SOURCE_DIR:?Set SatDump source directory}:/ingest:ro
       - ${OBJECT_PLATFORM_DATA_DIR}/migration:/reports:U
@@ -238,12 +289,32 @@ services:
 
   goes-dashboard:
     <<: *app
+    group_add: ["keep-groups"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=3).read()"]
       interval: 30s
       timeout: 5s
       retries: 6
-    command: ["python", "-m", "goes_dashboard", "--root", "/ingest", "--hours", "${GOES_DASHBOARD_WINDOW_HOURS:-168}", "--host", "0.0.0.0", "--port", "8080"]
+    command:
+      - python
+      - -m
+      - goes_dashboard
+      - --root
+      - /ingest
+      - --scan-path
+      - EMWIN
+      - --scan-path
+      - ARCHIVE/*/EMWIN
+      - --scan-path
+      - IMAGES/NWS
+      - --scan-path
+      - ARCHIVE/*/IMAGES/NWS
+      - --hours
+      - ${GOES_DASHBOARD_WINDOW_HOURS:-168}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
     volumes:
       - ${OBJECT_PLATFORM_SOURCE_DIR}:/ingest:ro
-    ports: ["${OBJECT_PLATFORM_DASHBOARD_BIND:-127.0.0.1}:18094:8080"]
+    ports: ["${OBJECT_PLATFORM_DASHBOARD_BIND:-0.0.0.0}:18094:8080"]

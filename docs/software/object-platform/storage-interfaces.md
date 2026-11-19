@@ -83,15 +83,17 @@ Job envelope:
 
 Stable internal API for other containers.
 
-Suggested endpoints:
+Read endpoints:
 
-- `GET /products/{id}`
-- `GET /products?family=TAF&since=...`
+- `GET /products/{id}` and `GET /products?limit=50`
 - `GET /stations/{code}`
-- `GET /lineage/{id}`
+- `GET /archive?family=goes-imagery&limit=40` with an optional `cursor`
+- `GET /archive/{id}?details=1` for an available object's location, product metadata, and lineage
 - `GET /objects/{product_id}/resolve`
-- `POST /replay` for controlled internal use
+
+The replay CLI submits write operations through RabbitMQ.
 
 ### `dashboard-api`
 
-Browser-facing API only. It should not expose raw CouchDB structure directly.
+`/` serves the archive. `/products/{id}` shows product details and `/files/{id}`
+streams the corresponding RustFS object. `/api/summary` exposes catalog totals.

@@ -16,7 +16,7 @@ def readiness_response(config):
         else:
             requests.get(f'{config.couchdb_url.rstrip("/")}/_up', timeout=2).raise_for_status()
             requests.get(f'{config.rustfs_endpoint}/health', timeout=2).raise_for_status()
-            if config.role not in {'catalog-api', 'materializer-worker', 'metadata-retention-controller'}:
+            if config.role != 'catalog-api':
                 broker = urlsplit(config.rabbitmq_url)
                 with socket.create_connection((broker.hostname, broker.port or 5672), timeout=2):
                     pass

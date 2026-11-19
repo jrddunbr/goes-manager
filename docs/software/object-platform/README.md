@@ -17,13 +17,13 @@ The current branch includes a single-host Podman deployment:
 - compose stack: [compose.object-platform.yml](../../../compose.object-platform.yml)
 - shared base image: [containers/object-platform/Containerfile](../../../containers/object-platform/Containerfile)
 - service packages under `src/object_platform_*`
-- one-shot bootstrap to provision buckets, databases, count views, and queue topology
-- `scripts/deploy_object_platform.py` for SSD setup, verified migration, and boot service generation
+- one-shot bootstrap to provision buckets, databases, catalog indexes, and queues
+- `scripts/deploy_object_platform.py` for SSD setup, resumable archive import, and boot service generation
 
-Start with the [deployment guide](deployment.md). Single-host credentials and networking
-are deliberately simpler than the multi-server privilege design. Archive import and
-reconciliation are implemented. Alerts, timelapse, analysis, and the dedicated
-observability agent are planned extensions and are not deployed.
+Start with the [deployment guide](deployment.md). The deployment includes archive
+import, live ingest, replay, reconciliation, an object-backed web archive, three
+derivative workers, and platform metrics. The [privilege boundaries](privilege-boundaries.md)
+describe the target design for a multi-server deployment.
 
 ## Contents
 
