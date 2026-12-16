@@ -414,7 +414,7 @@
               <a href="${productUrl(frame.relative_path)}" target="_blank" rel="noreferrer">Open image</a>
               <span class="image-meta">${escapeHtml(frame.awips_id)}</span>
             </div>
-            ${group.category !== "radar-regions" && group.frames.length > 1 ? `
+            ${group.frames.length > 1 ? `
               <div class="timeline-controls">
                 <button class="timeline-button" type="button" data-direction="older" ${frameIndex >= group.frames.length - 1 ? "disabled" : ""}>Older</button>
                 <button class="timeline-button" type="button" data-direction="newer" ${frameIndex === 0 ? "disabled" : ""}>Newer</button>

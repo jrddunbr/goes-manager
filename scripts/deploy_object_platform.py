@@ -237,7 +237,12 @@ def main(argv=None):
                                 help="Start the web services before running the archive import")
     migration_mode.add_argument("--detach-migration", action="store_true",
                                 help="Deploy the platform and run the archive import in a detached Podman container")
-    parser.add_argument("--enable-retention", action="store_true", help="Enable object deletion after successful import")
+    retention = parser.add_mutually_exclusive_group()
+    retention.add_argument("--enable-retention", dest="retention", action="store_true",
+                           help="Enable object deletion after successful import")
+    retention.add_argument("--disable-retention", dest="retention", action="store_false",
+                           help="Disable object and metadata retention")
+    parser.set_defaults(retention=None)
     parser.add_argument("--dashboard-bind",
                         help="IPv4 address for dashboards and metrics (defaults to the saved setting or 0.0.0.0)")
     parser.add_argument("--ssd-mount", type=Path, help="SSD mount point; defaults to data-dir parent")
@@ -308,6 +313,9 @@ def main(argv=None):
     for name in ["rustfs", "rustfs-logs", "couchdb", "rabbitmq", "migration", "testdata"]:
         (data / name).mkdir(exist_ok=True)
     values = {**IMAGES, **existing}
+    enable_retention = args.retention
+    if enable_retention is None:
+        enable_retention = existing.get("OBJECT_PLATFORM_RETENTION_ENABLED", "false").lower() == "true"
     dashboard_bind = args.dashboard_bind or existing.get("OBJECT_PLATFORM_DASHBOARD_BIND") or "0.0.0.0"
     values.update(OBJECT_PLATFORM_SOURCE_DIR=str(source), OBJECT_PLATFORM_DATA_DIR=str(data),
                   OBJECT_PLATFORM_DASHBOARD_BIND=dashboard_bind,
@@ -351,11 +359,11 @@ def main(argv=None):
     migration_compose = [compose[0], "--podman-run-args=--stop-timeout=15", *compose[1:]]
     if not (args.skip_migration or args.detach_migration):
         run([*migration_compose, "run", "--rm", "-T", "migration", "python", "-m", "object_platform_migration"], env=env)
-    if args.enable_retention:
+    if enable_retention:
         values["OBJECT_PLATFORM_RETENTION_ENABLED"] = "true"
         save_env(env_file, values)
         env.update(values)
-    enabled = WORKERS + (["retention-controller", "metadata-retention-controller"] if args.enable_retention else [])
+    enabled = WORKERS + (["retention-controller", "metadata-retention-controller"] if enable_retention else [])
     remaining = [service for service in enabled if service not in early_services]
     run([*compose, "up", "-d", "--no-build", "--force-recreate", *remaining], env=env)
     if args.detach_migration:
@@ -365,7 +373,7 @@ def main(argv=None):
         wait_healthy(compose, enabled, env, args.timeout)
     unit = systemd_unit(compose, env_file, source, data)
     unit = unit.replace("[Service]", f"ConditionPathIsMountPoint={mount}\n\n[Service]")
-    if args.enable_retention:
+    if enable_retention:
         # Explicitly include optional controllers in boot startup.
         unit = unit.replace('"backfill-runner"', '"backfill-runner" "retention-controller" "metadata-retention-controller"')
     unit_path = data / "goes-object-platform.service"

@@ -4,11 +4,10 @@ from __future__ import annotations
 from io import BytesIO
 import math
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
 
 from PIL import Image, UnidentifiedImageError
 
-from goes_dashboard.service import parse_product
+from goes_dashboard.service import analyze_text_product, classify_product_type, parse_filename
 
 
 class InvalidProduct(ValueError):
@@ -28,22 +27,20 @@ def decoder_for(family: str | None, key: str) -> str | None:
 
 def decode_fields(decoder: str, key: str, data: bytes, airports=None) -> dict:
     if decoder == "emwin":
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            product_path = root / PurePosixPath(key).name
-            product_path.write_bytes(data)
-            try:
-                parsed = parse_product(product_path, airports, root)
-            except (ValueError, UnicodeError) as exc:
-                raise InvalidProduct("Invalid EMWIN filename or bulletin") from exc
+        try:
+            parsed = parse_filename(Path(PurePosixPath(key).name))
+        except ValueError as exc:
+            raise InvalidProduct("Invalid EMWIN filename or bulletin") from exc
         if parsed is None:
             raise InvalidProduct("EMWIN parser returned no product")
+        fields = analyze_text_product(data.decode("utf-8", errors="ignore"), parsed, airports or {},
+                                      include_station_views=False)
         return {
-            "title": parsed.title, "summary": parsed.summary, "product_type": parsed.product_type,
-            "awips_id": parsed.awips_id, "station_codes": list(parsed.station_codes),
-            "detail_sections": [{"label": label, "value": value} for label, value in parsed.detail_sections],
+            "title": fields["title"], "summary": fields["summary"], "product_type": classify_product_type(parsed),
+            "awips_id": parsed.awips_id, "station_codes": list(fields["station_codes"]),
+            "detail_sections": [{"label": label, "value": value} for label, value in fields["detail_sections"]],
             "related_reports": [{"code": code, "summary": summary, "plain": plain}
-                                for code, summary, plain in parsed.related_reports],
+                                for code, summary, plain in fields["related_reports"]],
         }
     if decoder == "imagery":
         try:

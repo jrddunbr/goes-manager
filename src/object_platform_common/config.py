@@ -35,6 +35,8 @@ class PlatformConfig:
     monitored_services: tuple[str, ...] = ()
     alert_webhook_url: str = ""
     archive_import_id: str = ""
+    ingest_exclude_dirs: tuple[str, ...] = ()
+    schedule_timelapses: bool = False
 
 
 def load_config() -> PlatformConfig:
@@ -62,4 +64,7 @@ def load_config() -> PlatformConfig:
                                  if name.strip()),
         alert_webhook_url=os.environ.get("OBJECT_PLATFORM_ALERT_WEBHOOK_URL", "").strip(),
         archive_import_id=os.environ.get("OBJECT_PLATFORM_ARCHIVE_IMPORT_ID", ""),
+        ingest_exclude_dirs=tuple(name.strip() for name in os.environ.get("OBJECT_PLATFORM_INGEST_EXCLUDE_DIRS", "").split(",")
+                                  if name.strip()),
+        schedule_timelapses=os.environ.get("OBJECT_PLATFORM_SCHEDULE_TIMELAPSES", "false").lower() == "true",
     )

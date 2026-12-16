@@ -131,6 +131,7 @@ services:
       <<: *env
       OBJECT_PLATFORM_SERVICE_NAME: ingest-watcher
       OBJECT_PLATFORM_ROLE: ingest-watcher
+      OBJECT_PLATFORM_INGEST_EXCLUDE_DIRS: ${OBJECT_PLATFORM_INGEST_EXCLUDE_DIRS-ARCHIVE}
     volumes:
       - ${OBJECT_PLATFORM_SOURCE_DIR:?Set SatDump source directory}:/ingest:ro
 
@@ -185,6 +186,7 @@ services:
       <<: *env
       OBJECT_PLATFORM_SERVICE_NAME: timelapse-worker
       OBJECT_PLATFORM_ROLE: timelapse-worker
+      OBJECT_PLATFORM_SCHEDULE_TIMELAPSES: ${OBJECT_PLATFORM_SCHEDULE_TIMELAPSES:-true}
 
   catalog-api:
     <<: *app
@@ -221,6 +223,19 @@ services:
       <<: *env
       OBJECT_PLATFORM_SERVICE_NAME: metadata-retention-controller
       OBJECT_PLATFORM_ROLE: metadata-retention-controller
+
+  source-cleanup:
+    <<: *app
+    profiles: ["tools"]
+    group_add: ["keep-groups"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    command: ["python", "-m", "object_platform_common.source_cleanup"]
+    environment:
+      <<: *env
+    volumes:
+      - ${OBJECT_PLATFORM_SOURCE_DIR:?Set SatDump source directory}:/ingest:${OBJECT_PLATFORM_CLEANUP_MOUNT:-ro}
 
   reconciler:
     <<: *app
@@ -289,7 +304,11 @@ services:
 
   goes-dashboard:
     <<: *app
-    group_add: ["keep-groups"]
+    environment:
+      OBJECT_PLATFORM_COUCHDB_URL: http://${COUCHDB_USER:-goes}:${COUCHDB_PASSWORD:?Run deployment script}@couchdb:5984/
+      OBJECT_PLATFORM_RUSTFS_ENDPOINT: http://rustfs:9000
+      OBJECT_PLATFORM_RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?Run deployment script}
+      OBJECT_PLATFORM_RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?Run deployment script}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=3).read()"]
       interval: 30s
@@ -299,22 +318,13 @@ services:
       - python
       - -m
       - goes_dashboard
-      - --root
-      - /ingest
-      - --scan-path
-      - EMWIN
-      - --scan-path
-      - ARCHIVE/*/EMWIN
-      - --scan-path
-      - IMAGES/NWS
-      - --scan-path
-      - ARCHIVE/*/IMAGES/NWS
+      - --object-store
       - --hours
       - ${GOES_DASHBOARD_WINDOW_HOURS:-168}
+      - --image-hours
+      - "24"
       - --host
       - 0.0.0.0
       - --port
       - "8080"
-    volumes:
-      - ${OBJECT_PLATFORM_SOURCE_DIR}:/ingest:ro
     ports: ["${OBJECT_PLATFORM_DASHBOARD_BIND:-0.0.0.0}:18094:8080"]

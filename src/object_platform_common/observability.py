@@ -48,7 +48,7 @@ def collect_snapshot(config) -> dict:
     if reconciliation:
         reconciliation = {key: reconciliation[key] for key in (
             "catalog_checked", "objects_checked", "repairs", "updated_at", "integrity_checked",
-            "integrity_failures", "last_integrity_failure",
+            "integrity_failures", "last_integrity_failure", "object_listing_deferred",
         ) if key in reconciliation}
     return {"_id": SNAPSHOT_ID, "type": "platform_health", "doc_version": 1,
             "updated_at": datetime.now(timezone.utc).isoformat(), "healthy": all(checks.values()),
@@ -77,10 +77,10 @@ def format_metrics(snapshot: dict) -> str:
                       f"goes_platform_last_reconcile_repairs {last['repairs']}",
                       "# TYPE goes_platform_last_reconcile_timestamp_seconds gauge",
                       f"goes_platform_last_reconcile_timestamp_seconds {datetime.fromisoformat(last['updated_at']).timestamp()}"])
-        for key in ("integrity_checked", "integrity_failures"):
+        for key in ("integrity_checked", "integrity_failures", "object_listing_deferred"):
             if key in last:
                 metric = f"goes_platform_last_reconcile_{key}"
-                lines.extend([f"# TYPE {metric} gauge", f"{metric} {last[key]}"])
+                lines.extend([f"# TYPE {metric} gauge", f"{metric} {int(last[key])}"])
     return "\n".join(lines) + "\n"
 
 

@@ -6,10 +6,16 @@ from itertools import islice
 from pathlib import Path
 import time
 
+SOURCE_CLEANUP_DIR = ".goes-source-cleanup"
+
 
 def file_signature(stat):
     # Strings preserve nanosecond timestamps through JSON and JavaScript clients.
-    return [str(n) for n in (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)]
+    return [str(n) for n in file_identity(stat)]
+
+
+def file_identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 class FileState(AbstractContextManager):

@@ -4,12 +4,13 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import gzip
 import io
 import os
 import re
 import threading
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from importlib import resources
@@ -17,8 +18,9 @@ from pathlib import Path
 from statistics import mean
 from time import monotonic
 from typing import Callable, Iterable
+from urllib.parse import quote
 
-from flask import Flask, abort, jsonify, render_template, request, send_file
+from flask import Flask, Response, abort, jsonify, redirect, render_template, request, send_file
 from PIL import Image
 
 from object_platform_common.navigation import platform_url
@@ -35,6 +37,7 @@ FILENAME_RE = re.compile(
 LAT_LON_RE = re.compile(r"LAT\.\.\.LON\s+(?P<body>.+?)(?:\n\n|TIME\.\.\.|[&$]{2})", re.DOTALL)
 COORD_TOKEN_RE = re.compile(r"\b\d{4,5}\b")
 DEFAULT_WINDOW_HOURS = 6
+DEFAULT_IMAGE_HOURS = 24
 DEFAULT_EMWIN_ROOT = Path("EMWIN")
 RADAR_COMPOSITE_KEY_HEIGHT = 24
 RADAR_COMPOSITE_GRID = {
@@ -90,6 +93,8 @@ class EmwinProduct:
     image_slot: str = ""
     related_reports: tuple[tuple[str, str, str], ...] = ()
     station_views: dict[str, dict[str, object]] = field(default_factory=dict)
+    scan_signature: tuple[int, int, int, int] | None = None
+    object_version: str = ""
 
 
 @dataclass
@@ -817,6 +822,7 @@ def analyze_text_product(
     text: str,
     product: EmwinProduct,
     airport_index: dict[str, StationLocation],
+    *, include_station_views: bool = True,
 ) -> dict[str, object]:
     title, summary = summarise_text(text, product.awips_id)
     lines = split_nonempty_lines(text)
@@ -839,10 +845,11 @@ def analyze_text_product(
                 ("Latest decoded", metars[0]["summary"][:220]),
             )
             related_reports = tuple((decoded["station"], decoded["summary"], "") for decoded in metars)
-            station_views = {
-                decoded["station"]: build_station_specific_metar_view(product, decoded)
-                for decoded in reversed(metars)
-            }
+            if include_station_views:
+                station_views = {
+                    decoded["station"]: build_station_specific_metar_view(product, decoded)
+                    for decoded in reversed(metars)
+                }
         else:
             fallback_entries = build_sahourly_fallback_entries(lines)
             if fallback_entries:
@@ -873,12 +880,13 @@ def analyze_text_product(
                         + (f" {decoded['changes_plain']}." if decoded["changes_plain"] else "")
                     ),
                 )
-                for decoded in reversed(tafs)
-            )
-            station_views = {
-                decoded["station"]: build_station_specific_taf_view(product, decoded)
                 for decoded in tafs
-            }
+            )
+            if include_station_views:
+                station_views = {
+                    decoded["station"]: build_station_specific_taf_view(product, decoded)
+                    for decoded in reversed(tafs)
+                }
 
     elif product.family == "MIS":
         reports = [decoded for line in lines if (decoded := decode_metar_line(line.strip()))]
@@ -986,47 +994,41 @@ def parse_product(path: Path, airport_index: dict[str, StationLocation], root: P
         return None
 
     relative_path = str(path.resolve().relative_to(root.resolve()))
-    product = EmwinProduct(**{**asdict(product), "relative_path": relative_path})
+    product = replace(product, relative_path=relative_path)
+    return enrich_product(product, airport_index, lambda: path.read_text(encoding="utf-8", errors="ignore"))
 
+
+def enrich_product(product, airport_index, read_text):
     if product.category == "graphic":
         title, summary, image_category, image_slot = describe_graphic_product(product)
-        return EmwinProduct(
-            **{
-                **asdict(product),
-                "station_codes": (),
-                "product_type": classify_product_type(product),
-                "title": title,
-                "summary": summary,
-                "detail_sections": (
-                    ("Category", GRAPHIC_CATEGORY_LABELS.get(image_category, "Image")),
-                    ("Received", product.receipt_time.strftime("%b %d, %Y %H:%M UTC")),
-                    ("Format", product.extension.upper()),
-                ),
-                "image_category": image_category,
-                "image_slot": image_slot,
-            }
+        return replace(
+            product, product_type=classify_product_type(product), title=title, summary=summary,
+            detail_sections=(
+                ("Category", GRAPHIC_CATEGORY_LABELS.get(image_category, "Image")),
+                ("Received", product.receipt_time.strftime("%b %d, %Y %H:%M UTC")),
+                ("Format", product.extension.upper()),
+            ),
+            image_category=image_category, image_slot=image_slot,
         )
 
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        text = read_text()
     except OSError:
         return product
 
     analysis = analyze_text_product(text, product, airport_index)
-    return EmwinProduct(
-        **{
-            **asdict(product),
-            **{key: analysis[key] for key in (
-                "title", "summary", "station_codes", "lat_lon_centroid",
-                "detail_sections", "related_reports", "station_views",
-            )},
-            "product_type": classify_product_type(product),
-        }
+    return replace(
+        product, product_type=classify_product_type(product),
+        **{key: analysis[key] for key in (
+            "title", "summary", "station_codes", "lat_lon_centroid",
+            "detail_sections", "related_reports", "station_views",
+        )},
     )
 
 
 def iter_recent_products(root: Path, hours: int, airport_index: dict[str, StationLocation],
-                         scan_patterns: tuple[str, ...] = ()) -> Iterable[EmwinProduct]:
+                         scan_patterns: tuple[str, ...] = (),
+                         previous: dict[str, EmwinProduct] | None = None) -> Iterable[EmwinProduct]:
     cutoff = utc_now() - timedelta(hours=hours)
     cutoff_stamp = cutoff.strftime("%Y%m%d%H%M%S")
     directories = [str(root)]
@@ -1043,10 +1045,21 @@ def iter_recent_products(root: Path, hours: int, airport_index: dict[str, Statio
                         directories.append(entry.path)
                         continue
                     match = FILENAME_RE.match(entry.name)
-                    if match and match.group("receipt") >= cutoff_stamp and entry.is_file():
-                        product = parse_product(Path(entry.path), airport_index, root)
+                    if not match or match.group("receipt") < cutoff_stamp:
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        stat = entry.stat()
+                        signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                        product = previous.get(entry.path) if previous is not None else None
+                        if product is None or product.scan_signature != signature:
+                            parsed = parse_product(Path(entry.path), airport_index, root)
+                            product = replace(parsed, scan_signature=signature) if parsed is not None else None
                         if product is not None and product.receipt_time >= cutoff:
                             yield product
+                    except FileNotFoundError:
+                        continue
         except (FileNotFoundError, PermissionError):
             continue
 
@@ -1203,21 +1216,21 @@ def select_radar_composite_sources(images: list[EmwinProduct]) -> list[EmwinProd
 
 def radar_composite_signature(products: list[EmwinProduct]) -> str:
     return "|".join(
-        f"{product.image_slot}:{product.relative_path}:{product.receipt_time.isoformat()}"
+        f"{product.image_slot}:{product.relative_path}:{product.receipt_time.isoformat()}:{product.object_version}"
         for product in products
     )
 
 
-def render_radar_composite_image(products: list[EmwinProduct]) -> bytes:
+def render_radar_composite_image(products: list[EmwinProduct], *, read_image=None) -> bytes:
     if not products:
         raise ValueError("No radar products supplied for composite rendering.")
 
     frames: list[tuple[EmwinProduct, Image.Image]] = []
-    for product in products:
-        with Image.open(product.path) as handle:
-            frames.append((product, handle.convert("RGB")))
-
     try:
+        for product in products:
+            source = product.path if read_image is None else io.BytesIO(read_image(product))
+            with Image.open(source) as handle:
+                frames.append((product, handle.convert("RGB")))
         key_height = min(
             RADAR_COMPOSITE_KEY_HEIGHT,
             min(max(1, frame.height // 5) for _, frame in frames),
@@ -1275,8 +1288,10 @@ def build_radar_composite_state(images: list[EmwinProduct]) -> dict[str, object]
     }
 
 
-def recent_products(root: Path, hours: int, scan_patterns: tuple[str, ...] = ()) -> list[EmwinProduct]:
-    return sorted(iter_recent_products(root, hours, load_airport_index(), scan_patterns),
+def recent_products(root: Path, hours: int, scan_patterns: tuple[str, ...] = (),
+                    previous: list[EmwinProduct] | None = None) -> list[EmwinProduct]:
+    cached = {item.path: item for item in previous} if previous is not None else None
+    return sorted(iter_recent_products(root, hours, load_airport_index(), scan_patterns, cached),
                   key=lambda item: item.receipt_time, reverse=True)
 
 
@@ -1347,7 +1362,8 @@ def build_images_state(root: Path, hours: int, *, all_products: list[EmwinProduc
                 "awips_id": latest.awips_id,
                 "title": latest.title,
                 "image_slot": latest.image_slot,
-                "frames": [serialize_product(item) for item in items],
+                "frames": [{"relative_path": item.relative_path, "receipt_time": item.receipt_time.isoformat(),
+                            "summary": item.summary, "awips_id": item.awips_id} for item in items],
                 "latest_receipt_time": latest.receipt_time.isoformat(),
             }
         )
@@ -1362,26 +1378,33 @@ def build_images_state(root: Path, hours: int, *, all_products: list[EmwinProduc
         },
         "categories": categories,
         "radar_composite": radar_composite,
-        "images": [serialize_product(item) for item in images],
         "image_groups": grouped_images,
     }
 
 
 def create_app(root: Path | str = DEFAULT_EMWIN_ROOT, hours: int = DEFAULT_WINDOW_HOURS,
-               *, scan_patterns: tuple[str, ...] = ()) -> Flask:
+               *, scan_patterns: tuple[str, ...] = (), object_source=None, image_hours: int | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates")
     app.add_template_global(platform_url)
     emwin_root = Path(root).resolve()
     app.config["EMWIN_ROOT"] = emwin_root
     app.config["WINDOW_HOURS"] = hours
+    if image_hours is None:
+        image_hours = DEFAULT_IMAGE_HOURS if object_source is not None else hours
     app.config["CACHE_TTL_SECONDS"] = 30
     products: list[EmwinProduct] | None = None
     refresh: concurrent.futures.Future[list[EmwinProduct]] | None = None
     refresh_time = float("-inf")
+    loaded_hours = hours
+    refresh_hours = hours
     cache_lock = threading.Lock()
     refresh_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="emwin-scan")
-    page_products: list[EmwinProduct] | None = None
-    page_states: dict[Callable, dict[str, object]] = {}
+    images_snapshot: list[EmwinProduct] | None = None
+    images_refresh: concurrent.futures.Future[list[EmwinProduct]] | None = None
+    images_refresh_time = float("-inf")
+    image_refresh_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="emwin-images")
+    page_states: dict[Callable, tuple[list[EmwinProduct], dict[str, object]]] = {}
+    rendered: dict[str, tuple[dict, tuple[str, str], bytes, bytes | None]] = {}
     page_lock = threading.Lock()
     composite_cache: dict[str, object] = {
         "signature": None,
@@ -1393,33 +1416,75 @@ def create_app(root: Path | str = DEFAULT_EMWIN_ROOT, hours: int = DEFAULT_WINDO
     composite_lock = threading.Lock()
     composite_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="radar-composite")
 
-    def load_products() -> list[EmwinProduct] | None:
-        nonlocal products, refresh, refresh_time
+    def load_products() -> tuple[list[EmwinProduct], int] | None:
+        nonlocal products, refresh, refresh_time, loaded_hours, refresh_hours
         with cache_lock:
             if refresh is not None and refresh.done():
+                refresh_time = monotonic()
                 try:
                     products = refresh.result()
+                    loaded_hours = refresh_hours
+                    if loaded_hours < hours:
+                        refresh_time = float("-inf")
                 except Exception:
                     app.logger.exception("Could not refresh recent EMWIN products")
                 refresh = None
-                refresh_time = monotonic()
             if refresh is None and monotonic() - refresh_time >= app.config["CACHE_TTL_SECONDS"]:
-                refresh = refresh_executor.submit(recent_products, app.config["EMWIN_ROOT"],
-                                                  app.config["WINDOW_HOURS"], scan_patterns)
-            return products
+                if object_source is None:
+                    refresh = refresh_executor.submit(recent_products, app.config["EMWIN_ROOT"],
+                                                      app.config["WINDOW_HOURS"], scan_patterns, products)
+                else:
+                    refresh_hours = min(1, hours) if products is None else hours
+                    refresh = refresh_executor.submit(object_source.recent_products, refresh_hours, products)
+            return (products, loaded_hours) if products is not None else None
 
-    def load_page(builder) -> dict[str, object] | None:
-        nonlocal page_products
-        snapshot = load_products()
-        if snapshot is None:
+    def load_images() -> tuple[list[EmwinProduct], int] | None:
+        nonlocal images_snapshot, images_refresh, images_refresh_time
+        if object_source is None and image_hours == hours:
+            return load_products()
+        with cache_lock:
+            if images_refresh is not None and images_refresh.done():
+                images_refresh_time = monotonic()
+                try:
+                    images_snapshot = images_refresh.result()
+                except Exception:
+                    app.logger.exception("Could not refresh recent EMWIN images")
+                images_refresh = None
+            if images_refresh is None and monotonic() - images_refresh_time >= app.config["CACHE_TTL_SECONDS"]:
+                if object_source is None:
+                    images_refresh = image_refresh_executor.submit(
+                        recent_products, emwin_root, image_hours, scan_patterns, images_snapshot)
+                else:
+                    images_refresh = image_refresh_executor.submit(object_source.recent_images, image_hours, images_snapshot)
+            return (images_snapshot, image_hours) if images_snapshot is not None else None
+
+    def load_page(builder, load_snapshot=load_products) -> dict[str, object] | None:
+        loaded = load_snapshot()
+        if loaded is None:
             return None
+        snapshot, snapshot_hours = loaded
         with page_lock:
-            if page_products is not snapshot:
-                page_states.clear()
-                page_products = snapshot
-            if builder not in page_states:
-                page_states[builder] = builder(app.config["EMWIN_ROOT"], app.config["WINDOW_HOURS"], all_products=snapshot)
-            return page_states[builder]
+            cached = page_states.get(builder)
+            if cached is None or cached[0] is not snapshot:
+                cached = (snapshot, builder(emwin_root, snapshot_hours, all_products=snapshot))
+                page_states[builder] = cached
+            return cached[1]
+
+    def render_cached(template, state):
+        accepts_gzip = request.accept_encodings["gzip"] > 0
+        origin = (request.host_url, request.script_root)
+        with page_lock:
+            cached = rendered.get(template)
+            if cached is None or cached[0] is not state or cached[1] != origin:
+                cached = (state, origin, render_template(template, state=state).encode(), None)
+            if accepts_gzip and cached[3] is None:
+                cached = (*cached[:3], gzip.compress(cached[2], compresslevel=3, mtime=0))
+            rendered[template] = cached
+        response = Response(cached[3] if accepts_gzip else cached[2], mimetype="text/html")
+        response.vary.add("Accept-Encoding")
+        if accepts_gzip:
+            response.headers["Content-Encoding"] = "gzip"
+        return response
 
     def ensure_radar_composite_job(images: list[EmwinProduct]) -> tuple[dict[str, object] | None, bool]:
         state = build_radar_composite_state(images)
@@ -1448,7 +1513,8 @@ def create_app(root: Path | str = DEFAULT_EMWIN_ROOT, hours: int = DEFAULT_WINDO
 
         def _render_job() -> None:
             try:
-                payload = render_radar_composite_image(sources)
+                read_image = object_source.read_image if object_source is not None else None
+                payload = render_radar_composite_image(sources, read_image=read_image)
                 with composite_lock:
                     if composite_cache["signature"] == signature:
                         composite_cache["payload"] = payload
@@ -1470,15 +1536,16 @@ def create_app(root: Path | str = DEFAULT_EMWIN_ROOT, hours: int = DEFAULT_WINDO
         state = load_page(map_state)
         if state is None:
             return render_template("loading.html"), 503, {"Retry-After": "3"}
-        return render_template("dashboard.html", state=state)
+        return render_cached("dashboard.html", state)
 
     map_state = partial(build_dashboard_state, include_products=False)
 
     @app.get("/api/feed")
     def api_feed():
-        snapshot = load_products()
-        if snapshot is None:
+        loaded = load_products()
+        if loaded is None:
             return jsonify({"status": "loading"}), 503, {"Retry-After": "3"}
+        snapshot, snapshot_hours = loaded
         offset = max(0, request.args.get("offset", 0, type=int))
         product_type = request.args.get("type", "")
         station = request.args.get("station", "").strip().upper()
@@ -1495,20 +1562,21 @@ def create_app(root: Path | str = DEFAULT_EMWIN_ROOT, hours: int = DEFAULT_WINDO
                     break
         offset = min(offset, max(0, (len(matching) - 1) // page_size * page_size))
         return jsonify(products=[serialize_product(item) for item in matching[offset:offset + page_size]],
-                       offset=offset, page_size=page_size, total=len(matching))
+                       offset=offset, page_size=page_size, total=len(matching), hours=snapshot_hours)
 
     @app.get("/images")
     def images():
-        state = load_page(build_images_state)
+        state = load_page(build_images_state, load_images)
         if state is None:
             return render_template("loading.html"), 503, {"Retry-After": "3"}
-        return render_template("images.html", state=state)
+        return render_cached("images.html", state)
 
     @app.get("/api/radar-composite")
     def api_radar_composite():
-        snapshot = load_products()
-        if snapshot is None:
+        loaded = load_images()
+        if loaded is None:
             return jsonify({"ready": False}), 202
+        snapshot, _ = loaded
         state, ready = ensure_radar_composite_job([item for item in snapshot if item.category == "graphic"])
         if state is None:
             abort(404)
@@ -1538,6 +1606,17 @@ def create_app(root: Path | str = DEFAULT_EMWIN_ROOT, hours: int = DEFAULT_WINDO
         if not relative_path:
             abort(404)
 
+        if object_source is not None:
+            match = FILENAME_RE.match(Path(relative_path).name)
+            loaded = load_images() if match and match.group("queue") == "Z" else load_products()
+            if loaded is None:
+                return jsonify({"status": "loading"}), 503, {"Retry-After": "3"}
+            snapshot, _ = loaded
+            if not any(product.relative_path == relative_path for product in snapshot):
+                abort(404)
+            doc_id = quote(f"raw:{relative_path}", safe="/")
+            return redirect(platform_url(18090, f"/files/{doc_id}") + "?preview=1")
+
         requested_path = (app.config["EMWIN_ROOT"] / relative_path).resolve()
         root_path = app.config["EMWIN_ROOT"]
         try:
@@ -1552,6 +1631,8 @@ def create_app(root: Path | str = DEFAULT_EMWIN_ROOT, hours: int = DEFAULT_WINDO
 
     @app.get("/healthz")
     def healthz():
+        if object_source is not None:
+            return jsonify({"ok": True, "source": "rustfs", "indexed": load_products() is not None})
         return jsonify({"ok": app.config["EMWIN_ROOT"].exists(), "root": str(app.config["EMWIN_ROOT"])})
 
     return app
@@ -1560,9 +1641,11 @@ def create_app(root: Path | str = DEFAULT_EMWIN_ROOT, hours: int = DEFAULT_WINDO
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Serve the recent-EMWIN dashboard.")
     parser.add_argument("--root", default=str(DEFAULT_EMWIN_ROOT), help="Path to the EMWIN directory.")
+    parser.add_argument("--object-store", action="store_true", help="Read EMWIN from CouchDB and RustFS.")
     parser.add_argument("--scan-path", action="append", default=[],
                         help="Search only this directory or glob relative to the root. May be repeated.")
     parser.add_argument("--hours", type=int, default=DEFAULT_WINDOW_HOURS, help="Lookback window in hours.")
+    parser.add_argument("--image-hours", type=int, default=DEFAULT_IMAGE_HOURS, help="Imagery lookback window in hours.")
     parser.add_argument("--host", default="127.0.0.1", help="Flask bind host.")
     parser.add_argument("--port", type=int, default=8080, help="Flask bind port.")
     parser.add_argument("--debug", action="store_true", help="Enable Flask debug mode.")
@@ -1572,6 +1655,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    app = create_app(args.root, args.hours, scan_patterns=tuple(args.scan_path))
+    source = None
+    if args.object_store:
+        from object_platform_common.config import load_config
+        from .object_source import ObjectSource
+
+        source = ObjectSource(load_config())
+    app = create_app(args.root, args.hours, scan_patterns=tuple(args.scan_path), object_source=source,
+                     image_hours=args.image_hours)
     app.run(host=args.host, port=args.port, debug=args.debug)
     return 0

@@ -1,5 +1,6 @@
 from pathlib import Path
 import io
+import gzip
 from datetime import datetime, timezone
 from dataclasses import replace
 from threading import Event
@@ -31,6 +32,71 @@ def test_parse_filename_extracts_core_fields():
     assert product.category == "text"
 
 
+def test_object_dashboard_serves_initial_window_while_full_window_loads(tmp_path):
+    first_ready = Event()
+    expanding = Event()
+    release = Event()
+    product = parse_filename(Path('A_FXUS65KCYS142355_C_KWIN_20260414235559_410534-2-AFDCYSWY.TXT'))
+
+    class Source:
+        def recent_products(self, hours, previous):
+            if hours == 1:
+                assert previous is None
+                first_ready.set()
+                return [product]
+            assert hours == 6 and previous == [product]
+            expanding.set()
+            assert release.wait(3)
+            return [product, replace(product, relative_path='another-bulletin.txt')]
+
+    client = service.create_app(tmp_path, hours=6, object_source=Source()).test_client()
+    try:
+        assert client.get('/api/feed').status_code == 503
+        assert first_ready.wait(3)
+        deadline = monotonic() + 3
+        while (response := client.get('/api/feed')).status_code == 503 and monotonic() < deadline:
+            sleep(0.01)
+        assert response.json['total'] == 1 and response.json['hours'] == 1
+        assert expanding.wait(3)
+        preview = client.get('/api/product', query_string={'path': product.relative_path},
+                             base_url='http://pi.example:18094')
+        assert preview.location.startswith('http://pi.example:18090/files/raw%3A')
+        release.set()
+        deadline = monotonic() + 3
+        while (response := client.get('/api/feed')).json['hours'] == 1 and monotonic() < deadline:
+            sleep(0.01)
+        assert response.json['total'] == 2 and response.json['hours'] == 6
+    finally:
+        release.set()
+
+
+def test_object_image_dashboard_loads_24_hours_independently_of_text(tmp_path):
+    release = Event()
+    image = parse_filename(Path('Z_QATA00KWBC142355_C_KWIN_20260414235559_410534-3-RADNTHES.GIF'))
+
+    class Source:
+        def recent_products(self, hours, previous):
+            assert release.wait(3)
+            return []
+
+        def recent_images(self, hours, previous):
+            assert hours == 24 and previous is None
+            return [replace(image, image_category='radar-regions')]
+
+    client = service.create_app(tmp_path, hours=168, object_source=Source()).test_client()
+    try:
+        assert client.get('/api/feed').status_code == 503
+        deadline = monotonic() + 3
+        while (response := client.get('/images')).status_code == 503 and monotonic() < deadline:
+            sleep(0.01)
+        assert response.status_code == 200
+        assert b'images last 24 hours' in response.data
+        assert b'RADNTHES' in response.data
+        assert client.get('/api/product', query_string={'path': image.relative_path}).status_code == 302
+    finally:
+        release.set()
+
+
 def test_recent_scan_does_not_open_older_emwin_files(tmp_path, monkeypatch):
     monkeypatch.setattr(service, 'utc_now', lambda: datetime(2026, 4, 15, tzinfo=timezone.utc))
     stem = 'A_FXUS65KCYS142355_C_KWIN_{}_410534-2-AFDCYSWY.TXT'
@@ -58,13 +124,22 @@ def test_recent_scan_does_not_open_older_emwin_files(tmp_path, monkeypatch):
     assert len(list(service.iter_recent_products(tmp_path, 24, {}, ('ARCHIVE/*/EMWIN',)))) == 1
     assert opened == [archived]
 
+    previous = list(service.iter_recent_products(tmp_path, 24, {}, ('ARCHIVE/*/EMWIN',)))
+    opened.clear()
+    cache = {item.path: item for item in previous}
+    assert list(service.iter_recent_products(tmp_path, 24, {}, ('ARCHIVE/*/EMWIN',), cache)) == previous
+    assert not opened
+    archived.write_text('updated bulletin')
+    list(service.iter_recent_products(tmp_path, 24, {}, ('ARCHIVE/*/EMWIN',), cache))
+    assert opened == [archived]
+
 
 def test_dashboard_routes_share_background_scan(tmp_path, monkeypatch):
     scanning, release = Event(), Event()
     scans = []
     sample = service.parse_filename(Path('A_FXUS65KCYS142355_C_KWIN_20260414235559_410534-2-AFDCYSWY.TXT'))
 
-    def scan(root, hours, scan_patterns):
+    def scan(root, hours, scan_patterns, previous):
         scans.append((root, hours, scan_patterns))
         scanning.set()
         assert release.wait(3)
@@ -91,6 +166,10 @@ def test_dashboard_routes_share_background_scan(tmp_path, monkeypatch):
         sleep(0.01)
     page = client.get('/')
     assert page.status_code == 200 and b'bulletin-0.txt' not in page.data
+    compressed = client.get('/', base_url='http://pi.example:18094', headers={'Accept-Encoding': 'gzip'})
+    assert compressed.headers['Content-Encoding'] == 'gzip'
+    assert 'Accept-Encoding' in compressed.vary
+    assert b'href="http://pi.example:18090/">Home</a>' in gzip.decompress(compressed.data)
     assert client.get('/images').status_code == 200
     first = client.get('/api/feed').json
     last = client.get('/api/feed?target=product-bulletin-30-txt').json

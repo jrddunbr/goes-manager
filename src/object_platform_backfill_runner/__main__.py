@@ -6,6 +6,7 @@ from object_platform_common.config import load_config
 from object_platform_common.queue import RabbitQueueClient
 from object_platform_common.runtime import build_job
 from object_platform_common.service_main import main
+from object_platform_common.timelapses import MAX_HOURS, TITLES
 
 
 def timestamp(value: str) -> str:
@@ -29,9 +30,9 @@ def submit(argv: list[str]) -> int:
         selection.add_argument("--end", type=timestamp)
     actions.add_parser("reconcile")
     timelapse = actions.add_parser("timelapse")
-    timelapse.add_argument("--sequence", required=True)
+    timelapse.add_argument("--sequence", required=True, help=f"Imagery path or {', '.join(TITLES)}")
     timelapse.add_argument("--end", required=True, type=timestamp)
-    timelapse.add_argument("--hours", type=int, choices=range(1, 25), default=6, metavar="1–24")
+    timelapse.add_argument("--hours", type=int, choices=range(1, MAX_HOURS + 1), default=6, metavar=f"1–{MAX_HOURS}")
     timelapse.add_argument("--format", choices=("mp4", "webm", "gif"), default="mp4")
     timelapse.add_argument("--max-frames", type=int, choices=range(2, 241), default=120, metavar="2–240")
     timelapse.add_argument("--fps", type=int, choices=range(1, 31), default=10, metavar="1–30")

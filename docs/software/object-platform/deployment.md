@@ -212,6 +212,14 @@ confirmation. Failed or uncommitted checkpoints are safe to retry. Migration wri
 the completion checksum and source signature with the same catalog record, so live
 startup can recognize unchanged files without rehashing them.
 
+The SatDump deployment excludes the top-level `ARCHIVE` directory from live
+watcher scans. Set `OBJECT_PLATFORM_INGEST_EXCLUDE_DIRS` in `.env.object-platform`
+to a comma-separated list of top-level directory names, or an empty value to
+scan them all. Migration and explicit replay can still walk the archive. The
+watcher reuses up to 200,000 unchanged receipts. Rechecks are staggered between
+50 and 70 minutes so batches learned together do not expire at once. A changed
+filesystem signature triggers a fresh lookup immediately.
+
 Reconciliation visits at most `OBJECT_PLATFORM_RECONCILE_BATCH_SIZE` catalog records
 and up to 500 source objects per pass, advancing key cursors in CouchDB's `control`
 database. The default interval is 60 seconds, separately from retention. This bounds
@@ -220,6 +228,11 @@ processing uses the job queues. The reconciler streams each eligible raw object
 it visits and compares its size and SHA-256 against the catalog. It logs mismatches
 and reports counts and the last failure in the observability snapshot. Corrupt
 objects are reported for review. Existing missing-object repair still applies.
+Object listing uses a single attempt with a 30-second read timeout. When RustFS
+is busy, the reconciler saves completed catalog checks and retries listing from
+its existing cursor after five minutes. Repeated listing failures double the
+delay up to one hour. Catalog checks continue on the configured interval, and an
+explicit reconcile replay can retry the listing immediately.
 
 Import time depends on per-file throughput as well as archive size. Keep the session
 running in `tmux` and monitor migration progress and SSD space. If needed, set
@@ -247,8 +260,12 @@ file previews and downloads from RustFS. The app creates its catalog index on
 first use for existing deployments. Building that index can take time on a
 large archive. The JSON summary is at `http://<pi-lan-ip>:18090/api/summary`.
 
-The EMWIN station map and imagery dashboard at `http://<pi-lan-ip>:18094/` continue
-to read `/ingest`. Platform metrics and the latest health snapshot are available
+The EMWIN station map and imagery dashboard at `http://<pi-lan-ip>:18094/` uses
+the CouchDB archive date index to select candidates and filters them by the
+receipt timestamp. It reads archived bulletins and radar images from RustFS.
+The bulletin dashboard loads the latest hour first while warming its full
+lookback. The Images page uses a separate 24-hour window from its first load.
+Platform metrics and the latest health snapshot are available
 at `http://<pi-lan-ip>:18095/metrics` and `http://<pi-lan-ip>:18095/snapshot`.
 
 For new deployments the dashboards and observability agent listen on all IPv4 interfaces, so the
@@ -278,13 +295,52 @@ import time, retaining historical material for a full configured period instead
 of immediately expiring old files. Source mtime is recorded separately for ordering.
 
 After reviewing migration results, rerun with `--enable-retention` to enable both
-controllers. This affects objects and metadata, never the source directory.
+controllers for objects and metadata. Later deploys use the saved setting. To
+turn off expiration, use `--disable-retention`. The object controller queries
+deadlines indexed in CouchDB, then applies expiry in RustFS with a conditional
+delete against the recorded ETag.
 Defaults are 180 days for EMWIN text, 90 days for graphics, 400 days for CBOR, and
 180 days for other files, followed by a seven-day cushion and a one-day deletion
 grace. Metadata remains for seven days after object deletion. Pins and legal holds
 are respected. Customize `retention_profile` documents in CouchDB's `control`
 database before new uploads; existing object deadlines are retained. Profile
 seeding preserves operator edits.
+
+### Remove archived source copies
+
+Disable the legacy `goes-retention.timer` if installed. Its filesystem aging rules
+can move or delete SatDump files before they're archived. The `source-cleanup`
+tool checks the exact catalog key, the source SHA-256, and a RustFS readback.
+Uncataloged, changed, missing, corrupt, and expiring files stay in the source tree.
+Run a bounded preview as the platform user from the deployment directory.
+
+For routine cleanup, add `--recorded-checksum` to match the saved filesystem
+fingerprint and the current RustFS object's size, ETag, and SHA-256 metadata.
+Files without matching records stay on disk. The default mode reads and hashes
+both copies and can also detect corruption in the stored bytes.
+
+```bash
+compose=("$HOME/.local/bin/podman-compose" --in-pod false --profile tools --profile retention \
+  --env-file .env.object-platform -p goes-object-platform -f compose.object-platform.yml)
+"${compose[@]}" run --no-deps --rm -T retention-controller python -m object_platform_retention_controller --plan
+"${compose[@]}" run --no-deps --rm -T source-cleanup python -m object_platform_common.source_cleanup --prefix EMWIN --limit 100
+```
+
+Before applying cleanup, make sure the RustFS-backed dashboards work and pause
+SatDump and other writers of the selected source files. Apply requires write
+and search permissions for the source directories. Select a file or directory
+with `--prefix` and add `--execute`. Set `OBJECT_PLATFORM_CLEANUP_MOUNT=rw`
+for that command to make the source bind mount writable.
+
+```bash
+OBJECT_PLATFORM_CLEANUP_MOUNT=rw "${compose[@]}" run --no-deps --rm -T source-cleanup \
+  python -m object_platform_common.source_cleanup --prefix EMWIN --execute
+```
+
+Interrupted cleanup may leave a recoverable file under
+`satellite_raw/.goes-source-cleanup/run-*` at its original relative path. The
+ingest walker excludes this directory. Source cleanup reads both copies once,
+so a broad cleanup can take time on the Pi.
 
 Live ingest decodes EMWIN text, image headers, and SatDump CBOR metadata. It
 generates structured packages for recognized weather alert bulletins and RGB
@@ -347,7 +403,20 @@ podman-compose --in-pod false --env-file .env.object-platform -p goes-object-pla
 
 The sequence is the stored object path without the SatDump timestamp directory
 and, for numbered bands, without the timestamp in the filename. Timelapses need
-at least two indexed frames. Replay also supports `webm` and `gif` output.
+at least two indexed frames. `--hours` accepts 1 through 720, and replay also
+supports `webm` and `gif` output. The aliases `us-weather-map`, `japan-infrared`,
+`africa-infrared`, and `new-england-radar` select the U.S. HRIT surface chart,
+the Japanese western North Pacific and East African infrared EMWIN sequences,
+and the NWS Northeast radar mosaic covering New England, respectively.
+Use `us-radar` for the NWS national radar mosaic.
+
+The timelapse worker refreshes seven-day clips once per UTC day and 30-day
+clips once per UTC week (starting Monday). It queues the latest run in each
+cadence when it starts, including three GOES-19 false-color map sectors and
+the five products above. The worker samples available frames across the
+requested window and records the actual first and last frames with each clip.
+Early clips may cover less than the requested window while the archive fills.
+Set `OBJECT_PLATFORM_SCHEDULE_TIMELAPSES=false` to disable the scheduled clips.
 
 Stop the generated systemd service, or use the same Compose command with `stop`,
 to return to the original filesystem services. Do not delete store directories

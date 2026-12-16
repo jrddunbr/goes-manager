@@ -1,10 +1,12 @@
 """Build replayable derivatives from cataloged source objects."""
 from __future__ import annotations
 
+from compression import zstd
 from datetime import datetime, timedelta, timezone
 import hashlib
 from io import BytesIO
 import json
+import logging
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -15,10 +17,12 @@ from PIL import Image, ImageOps, ImageStat
 
 from goes_dashboard.service import parse_filename
 
+from . import timelapses
 from .couchdb import CouchDBClient
 from .storage import RustFSClient, sha256_file
 
 UTC = timezone.utc
+logger = logging.getLogger(__name__)
 ALERT_FAMILIES = frozenset({"AVW", "BZW", "CAE", "CDW", "CFW", "DSW", "EWW", "FFS", "FFW",
                             "FLW", "FLS", "HLS", "HMW", "MWS", "RFW", "SMW", "SVR", "SVS",
                             "TOR", "TRW", "TSW", "WSW", "WWA"})
@@ -246,7 +250,8 @@ def asset_sources(catalog, asset: dict) -> list[dict]:
     lineage = asset.get("lineage") or {}
     identifiers = lineage.get("derived_from") or []
     versions = lineage.get("source_versions") or []
-    if not identifiers or len(identifiers) != len(versions) or len(identifiers) > 240:
+    limit = 720 if (asset.get("video") or {}).get("sequence") == timelapses.FORECAST else 240
+    if not identifiers or len(identifiers) != len(versions) or len(identifiers) > limit:
         return []
     documents = catalog.get_documents(identifiers)
     sources = [documents.get(item) for item in identifiers]
@@ -263,7 +268,8 @@ def repair_timelapse(config, catalog, storage, asset: dict, sources: list[dict])
         return None
     if not storage.object_exists(config.timelapse_bucket, key):
         with TemporaryDirectory() as work:
-            target = encode_timelapse(storage, sources, Path(work), kind, video["fps"])
+            target = encode_timelapse(storage, sources, Path(work), kind, video["fps"],
+                                      forecast_frames=video.get("forecast_frames"))
             save_asset(config, catalog, storage, "timelapse", asset["_id"], key, target,
                        asset["title"], sources, asset["source_time"], {"video": video})
     return asset["_id"]
@@ -278,7 +284,8 @@ def build_timelapse(config, catalog, storage, operations, payload: dict) -> str 
     hours, max_frames, fps = (int(payload.get(key, default)) for key, default in
                               (("hours", 6), ("max_frames", 120), ("fps", 10)))
     kind = payload.get("format", "mp4")
-    if not sequence or not 1 <= hours <= 24 or not 2 <= max_frames <= 240 or not 1 <= fps <= 30 or kind not in VIDEO_FORMATS:
+    if (not sequence or not 1 <= hours <= timelapses.MAX_HOURS
+            or not 2 <= max_frames <= 240 or not 1 <= fps <= 30 or kind not in VIDEO_FORMATS):
         raise ValueError("Invalid timelapse sequence, window, frame count, frame rate or format")
     request_id = f"timelapse-run:{identity([sequence, end.isoformat(), hours, max_frames, fps, kind, 1])}"
     if payload.get("automatic"):
@@ -286,39 +293,88 @@ def build_timelapse(config, catalog, storage, operations, payload: dict) -> str 
         if done:
             return done.get("asset_id")
     start = end - timedelta(hours=hours)
-    frames = catalog.imagery_frames(sequence, int(start.timestamp() * 1000), int(end.timestamp() * 1000), 5001)
-    if len(frames) > 5000:
-        raise ValueError("Timelapse window contains more than 5,000 frames; use a shorter window")
-    asset_id = None
-    if len(frames) >= 2:
+    forecast_frames = None
+    coverage = {}
+    label = Path(sequence).stem
+    if sequence in timelapses.TITLES or hours > 24:
+        archive_frames = timelapses.archive_frames(catalog, sequence, start, end, max_frames, config.source_bucket)
+        count = len(archive_frames)
+        chosen = list({doc["_id"]: doc for _, documents in archive_frames for doc in documents}.values())
+        label = timelapses.TITLES.get(sequence, label)
+        if sequence in timelapses.GOES_SEQUENCES:
+            label = f"GOES-19 {PurePosixPath(sequence).parent.name} false color"
+        if archive_frames:
+            coverage = {"first_frame_at": archive_frames[0][0].isoformat(),
+                        "last_frame_at": archive_frames[-1][0].isoformat()}
+        if sequence == timelapses.FORECAST:
+            forecast_frames = [[stamp.isoformat(), [doc["_id"] for doc in documents]]
+                               for stamp, documents in archive_frames]
+    else:
+        frames = catalog.imagery_frames(sequence, int(start.timestamp() * 1000), int(end.timestamp() * 1000), 5001)
+        if len(frames) > 5000:
+            raise ValueError("Timelapse window contains more than 5,000 frames; use a shorter window")
         count = min(max_frames, len(frames))
-        chosen = [frames[round(index * (len(frames) - 1) / (count - 1))] for index in range(count)]
-        digest = identity([request_id, [[frame["_id"], source_version(frame)] for frame in chosen]])
+        chosen = [frames[round(index * (len(frames) - 1) / (count - 1))] for index in range(count)] if count >= 2 else frames
+    asset_id = None
+    if count >= 2:
+        identity_parts = [request_id, [[frame["_id"], source_version(frame)] for frame in chosen]]
+        if forecast_frames is not None:
+            identity_parts.append(forecast_frames)
+            coverage["forecast_frames"] = forecast_frames
+        digest = identity(identity_parts)
         asset_id = f"derived:timelapse:{digest}"
         key = f"v1/{digest[:2]}/{digest}.{kind}"
         existing = catalog.get_document(asset_id)
         if not existing or (existing.get("retention", {}).get("status") not in {"deleted", "pending_delete"} and
                             not storage.object_exists(config.timelapse_bucket, key)):
+            if hours > 24:
+                logger.info("Rendering %s-hour timelapse for %s with %s frames", hours, sequence, count)
             with TemporaryDirectory() as work:
-                target = encode_timelapse(storage, chosen, Path(work), kind, fps)
+                if forecast_frames is None:
+                    target = encode_timelapse(storage, chosen, Path(work), kind, fps)
+                else:
+                    target = encode_timelapse(storage, chosen, Path(work), kind, fps, forecast_frames=forecast_frames)
+                window = f"{hours // 24} d" if hours > 24 and hours % 24 == 0 else f"{hours} h"
                 save_asset(config, catalog, storage, "timelapse", asset_id, key, target,
-                           f"{Path(sequence).stem} · {hours} h timelapse", chosen, end.isoformat(),
+                           f"{label} · {window} timelapse", chosen, end.isoformat(),
                            {"video": {"sequence": sequence, "start": start.isoformat(), "end": end.isoformat(),
-                                      "fps": fps, "frame_count": count}})
+                                      "fps": fps, "frame_count": count, **coverage}})
+                if hours > 24:
+                    logger.info("Saved %s-hour timelapse for %s as %s", hours, sequence, asset_id)
+    else:
+        logger.info("Only %s frames available for %s in the %s-hour window ending %s", count, sequence, hours, end)
     if payload.get("automatic") and asset_id:
         operations.create_document(request_id, {"_id": request_id, "type": "timelapse_run", "doc_version": 1,
                                                "asset_id": asset_id, "created_at": datetime.now(UTC).isoformat()})
     return asset_id
 
 
-def encode_timelapse(storage, frames: list[dict], work: Path, kind: str, fps: int) -> Path:
-    for index, raw in enumerate(frames):
-        with Image.open(BytesIO(read_source(storage, raw, 48 * 1024 * 1024))) as image:
-            if image.width * image.height > 40_000_000:
-                raise ValueError("Timelapse frame exceeds 40 megapixels")
-            image.thumbnail((960, 960))
-            with ImageOps.pad(image.convert("RGB"), (960, 960), color="black") as frame:
+def encode_timelapse(storage, frames: list[dict], work: Path, kind: str, fps: int, *, forecast_frames=None) -> Path:
+    if forecast_frames is not None:
+        documents = {doc["_id"]: doc for doc in frames}
+
+        def read_bulletin(key):
+            limit = 8 * 1024 * 1024
+            data = read_source(storage, documents[key], limit)
+            if key.endswith(".zst"):
+                with zstd.ZstdFile(BytesIO(data)) as compressed:
+                    data = compressed.read(limit + 1)
+                if len(data) > limit:
+                    raise SourceTooLarge(f"Decoded forecast exceeds {limit} bytes")
+            return data.decode("utf-8", errors="replace")
+
+        render = timelapses.forecast_renderer(read_bulletin)
+        for index, (stamp, keys) in enumerate(forecast_frames):
+            with render(datetime.fromisoformat(stamp), keys) as frame:
                 frame.save(work / f"{index:04d}.jpg", quality=90)
+    else:
+        for index, raw in enumerate(frames):
+            with Image.open(BytesIO(read_source(storage, raw, 48 * 1024 * 1024))) as image:
+                if image.width * image.height > 40_000_000:
+                    raise ValueError("Timelapse frame exceeds 40 megapixels")
+                image.thumbnail((960, 960))
+                with ImageOps.pad(image.convert("RGB"), (960, 960), color="black") as frame:
+                    frame.save(work / f"{index:04d}.jpg", quality=90)
     target = work / f"timelapse.{kind}"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-framerate", str(fps),
                     "-i", str(work / "%04d.jpg"), *VIDEO_FORMATS[kind], "-threads", "2", str(target)],

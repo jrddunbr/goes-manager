@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 
 logger = logging.getLogger(__name__)
+SMALL_OBJECT_LIMIT = 1024 * 1024
 
 
 class ObjectVerificationError(RuntimeError):
@@ -34,21 +35,23 @@ class RustFSClient:
         self.secret_key = secret_key
         self._ensured_buckets = set()
 
-    def _client(self):
+    def _create_client(self, *, connect_timeout=10, read_timeout=120, total_attempts=6):
         import boto3
         from botocore.config import Config
 
-        if hasattr(self, "_cached_client"):
-            return self._cached_client
-        self._cached_client = boto3.client(
+        return boto3.client(
             "s3",
             endpoint_url=self.endpoint,
             aws_access_key_id=self.access_key,
             aws_secret_access_key=self.secret_key,
             region_name="us-east-1",
-            config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 5},
-                          connect_timeout=10, read_timeout=120),
+            config=Config(s3={"addressing_style": "path"}, retries={"total_max_attempts": total_attempts},
+                          connect_timeout=connect_timeout, read_timeout=read_timeout),
         )
+
+    def _client(self):
+        if not hasattr(self, "_cached_client"):
+            self._cached_client = self._create_client()
         return self._cached_client
 
     def ensure_bucket(self, bucket: str) -> None:
@@ -142,18 +145,20 @@ class RustFSClient:
             handle.write(payload)
             return Path(handle.name)
 
-    def verify_object(self, bucket: str, key: str, checksum: str, size: int) -> None:
+    def verify_object(self, bucket: str, key: str, checksum: str, size: int, *, etag: str | None = None) -> None:
         """Read back incrementally; ETags are not checksums for multipart uploads."""
         try:
-            response = self._client().get_object(Bucket=bucket, Key=key)
+            conditions = {"IfMatch": '"' + etag.strip('"') + '"'} if etag else {}
+            response = self.open_object(bucket, key, **conditions)
         except Exception as exc:
             # Import lazily so checksum-only callers can run without boto3 installed.
             from botocore.exceptions import ClientError
 
-            if isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") in {
-                "NoSuchKey", "NotFound", "404",
-            }:
-                raise ObjectVerificationError(f"Missing object: {bucket}/{key}") from exc
+            if isinstance(exc, ClientError) and (
+                exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "NotFound", "404", "PreconditionFailed"}
+                or exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") in {404, 412}
+            ):
+                raise ObjectVerificationError(f"Missing or changed object: {bucket}/{key}") from exc
             raise
         digest = hashlib.sha256()
         actual_size = 0
@@ -179,5 +184,9 @@ class RustFSClient:
         arguments = {"Bucket": bucket, "MaxKeys": limit}
         if start_after:
             arguments["StartAfter"] = start_after
-        response = self._client().list_objects_v2(**arguments)
+        # The controller retries on its next pass. Keep one slow listing from
+        # holding up repeated integrity checks or competing with live uploads.
+        if not hasattr(self, "_listing_client"):
+            self._listing_client = self._create_client(connect_timeout=5, read_timeout=30, total_attempts=1)
+        response = self._listing_client.list_objects_v2(**arguments)
         return response.get("Contents", []), response.get("IsTruncated", False)

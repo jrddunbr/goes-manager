@@ -52,10 +52,15 @@ def platform(tmp_path, monkeypatch):
                 return False
             self.docs[key] = deepcopy(updated)
             return True
+        def update_documents(self, edits):
+            for key, edit in edits.items():
+                self.update_document(key, edit)
         def iter_documents(self, page_size=500, *, start_after=None, max_documents=None):
             docs = sorted(deepcopy(list(self.docs.values())), key=lambda d: d["_id"])
             docs = [doc for doc in docs if not start_after or doc["_id"] > start_after]
             yield from docs if max_documents is None else docs[:max_documents]
+        def retention_candidates(self, now, *, fresh=False):
+            yield from self.iter_documents()
         def delete_document(self, key):
             self.docs.pop(key, None)
 
@@ -331,13 +336,28 @@ def test_verify_reads_stream_and_rejects_multipart_etag_as_checksum(monkeypatch)
         storage.verify_object('bucket', 'key', hashlib.sha256(b'wrong').hexdigest(), 7)
 
 
+def test_reconciler_object_listing_has_independent_retry_budget(monkeypatch):
+    settings = []
+
+    class Client:
+        def list_objects_v2(self, **kwargs):
+            assert kwargs == {'Bucket': 'bucket', 'MaxKeys': 5, 'StartAfter': 'cursor'}
+            return {'Contents': [{'Key': 'next'}], 'IsTruncated': True}
+
+    storage = RustFSClient('', '', '')
+    monkeypatch.setattr(storage, '_create_client', lambda **kwargs: settings.append(kwargs) or Client())
+    assert storage.list_object_page('bucket', 'cursor', 5) == ([{'Key': 'next'}], True)
+    storage.list_object_page('bucket', 'cursor', 5)
+    assert settings == [{'connect_timeout': 5, 'read_timeout': 30, 'total_attempts': 1}]
+
+
 @pytest.mark.parametrize("project", ["alerts", "analysis", "timelapse"])
 def test_project_entrypoints_route_to_matching_handler(monkeypatch, project):
     config = replace(load_config(), role=f"{project}-worker")
     monkeypatch.setattr(runtime, "start_health_server", lambda config: None)
     calls = []
     monkeypatch.setattr(runtime, "run_consumer", lambda config, handler: handler({"sentinel": True}))
-    monkeypatch.setattr(runtime.derivatives, "run_derivative", lambda *args: calls.append(args))
+    monkeypatch.setattr(runtime.derivatives, "run_derivative", lambda *args, **kwargs: calls.append(args))
     runtime.run_service(config)
     assert calls == [(config, project, {"sentinel": True})]
 
@@ -383,10 +403,10 @@ def test_watcher_state_is_in_couchdb_and_requires_two_observations(platform):
     path = config.input_root / 'new.bin'
     path.write_bytes(b'new')
     with runtime.open_file_state(config) as state:
-        assert runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog')) == 0
+        assert runtime.scan_ingest_once(config, state, queue()) == 0
     assert db['catalog']['raw:new.bin']['filesystem']['phase'] == 'candidate'
     with runtime.open_file_state(config) as state:
-        assert runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog')) == 1
+        assert runtime.scan_ingest_once(config, state, queue()) == 1
     assert db['catalog']['raw:new.bin']['filesystem']['phase'] == 'queued'
     assert len(jobs) == 1
 
@@ -396,11 +416,83 @@ def test_failed_watcher_publish_does_not_mark_file_queued(platform):
     path = config.input_root / 'new.bin'
     path.write_bytes(b'new')
     with runtime.open_file_state(config) as state:
-        runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog'))
+        runtime.scan_ingest_once(config, state, queue())
     queue.fail = True
     with pytest.raises(RuntimeError), runtime.open_file_state(config) as state:
-        runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog'))
+        runtime.scan_ingest_once(config, state, queue())
     assert db['catalog']['raw:new.bin']['filesystem']['phase'] == 'candidate'
+
+
+def test_watcher_skips_archive_and_reuses_only_unchanged_files(platform, monkeypatch):
+    config, db, _, _, _, queue = platform
+    config = replace(config, ingest_exclude_dirs=('ARCHIVE',))
+    path = config.input_root / 'live.bin'
+    path.write_bytes(b'old')
+    archive = config.input_root / 'ARCHIVE'
+    archive.mkdir()
+    (archive / 'historical.bin').write_bytes(b'old')
+    runtime.process_upload_job(config, {'path': str(path), 'dispatch': False})
+    cache = {}
+    lookups = []
+    with runtime.open_file_state(config) as state:
+        state.set(path, path.stat(), 'indexed')
+        state.flush()
+        get = state.catalog.get_documents
+
+        def read(ids):
+            lookups.append(ids)
+            return get(ids)
+
+        monkeypatch.setattr(state.catalog, 'get_documents', read)
+        assert runtime.scan_ingest_once(config, state, queue(), settled=cache) == 0
+        assert runtime.scan_ingest_once(config, state, queue(), settled=cache) == 0
+        assert lookups == [['raw:live.bin']]
+        path.write_bytes(b'changed')
+        assert runtime.scan_ingest_once(config, state, queue(), settled=cache) == 0
+        assert runtime.scan_ingest_once(config, state, queue(), settled=cache) == 1
+    assert 'raw:ARCHIVE/historical.bin' not in db['catalog']
+
+
+def test_watcher_cache_bound_applies_to_reused_receipts(platform, monkeypatch):
+    config, _, _, _, _, queue = platform
+    paths = [config.input_root / name for name in ('new', 'cached')]
+    for path in paths:
+        path.write_bytes(b'archive')
+    monkeypatch.setattr(runtime, 'WATCHER_RECEIPT_LIMIT', 1)
+    monkeypatch.setattr(runtime, 'iter_source_entries', lambda *args, **kwargs: ((p, p.stat()) for p in paths))
+    with runtime.open_file_state(config) as state:
+        state.batch_size = 1
+        for path in paths:
+            state.set(path, path.stat(), 'indexed')
+        state.flush()
+        cache = {paths[1]: (runtime.file_identity(paths[1].stat()), runtime.time.monotonic() + 60)}
+        runtime.scan_ingest_once(config, state, queue(), settled=cache)
+        assert list(cache) == [paths[0]]
+
+
+def test_reconcile_keeps_catalog_progress_when_rustfs_listing_is_busy(platform, monkeypatch):
+    from botocore.exceptions import ClientError
+
+    config, db, _, _, store, _ = platform
+    config = replace(config, reconcile_batch_size=1)
+    db['catalog']['raw:a'] = {'_id': 'raw:a', 'type': 'raw_product'}
+
+    calls = []
+
+    def unavailable(*args):
+        calls.append(args)
+        raise ClientError({'Error': {'Code': 'ServiceUnavailable'}}, 'ListObjectsV2')
+
+    monkeypatch.setattr(store, 'list_object_page', unavailable)
+    assert runtime.process_reconcile_scan(config) == 0
+    with runtime.open_file_state(config) as state:
+        assert state.cursor('catalog') == 'raw:a'
+        assert state.cursor('objects') == ''
+    assert db['operations'][runtime.RECONCILE_ID]['object_listing_deferred'] is True
+    assert runtime.process_reconcile_scan(config) == 0
+    assert len(calls) == 1
+    assert runtime.process_reconcile_scan(config, {}) == 0
+    assert len(calls) == 2
 
 
 def test_prefetched_checkpoint_cache_is_bounded(platform):
@@ -426,7 +518,7 @@ def test_import_seeds_watcher_and_fast_resume(platform, tmp_path):
     assert doc['fingerprint']['sha256'] == hashlib.sha256(b'archive').hexdigest()
     assert 'sha256' not in doc['object_store']
     with runtime.open_file_state(config) as state:
-        assert runtime.scan_ingest_once(config, state, queue(), runtime.CouchDBClient('', 'catalog')) == 0
+        assert runtime.scan_ingest_once(config, state, queue()) == 0
     result = migration.migrate(config, report)
     assert result['reused'] == 1 and result['imported'] == 1
     assert store.uploads == 1 and not jobs

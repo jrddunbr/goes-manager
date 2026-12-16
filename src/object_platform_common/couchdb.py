@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 import json
 
 logger = logging.getLogger(__name__)
@@ -15,8 +15,14 @@ class CouchDBClient:
     def __init__(self, base_url: str, database: str = "catalog", *, session=None) -> None:
         import requests
 
+        url = urlsplit(base_url)
         self.http = session if session is not None else requests
-        self.base_url = base_url.rstrip("/")
+        if url.username is not None:
+            if session is None:
+                self.http = requests.Session()
+            self.http.auth = (unquote(url.username), unquote(url.password or ""))
+            url = url._replace(netloc=url.netloc.rsplit("@", 1)[-1])
+        self.base_url = url.geturl().rstrip("/")
         self.database = database
 
     @property
@@ -49,7 +55,7 @@ class CouchDBClient:
 
     def ensure_databases(self, databases: list[str]) -> None:
         for database in databases:
-            CouchDBClient(self.base_url, database).ensure_database()
+            CouchDBClient(self.base_url, database, session=self.http).ensure_database()
 
     def upsert_document(self, doc_id: str, document: dict[str, object]) -> None:
         self.ensure_database()
@@ -201,13 +207,50 @@ class CouchDBClient:
             """}},
         })
 
-    def archive_page(self, family: str, limit: int, cursor: list | None = None) -> tuple[list, list | None]:
+    def iter_view_range(self, design, view, end, map_function, *, fresh=False):
+        url = f"{self.database_url}/{design}/_view/{view}"
+        cursor = None
+        page_size = 500
+        while True:
+            params = {"include_docs": "true", "limit": page_size + 1,
+                      "startkey": json.dumps(cursor or []), "endkey": json.dumps(end),
+                      "update": ("true" if fresh else "lazy") if cursor is None else "false"}
+            response = self.http.get(url, params=params, timeout=120)
+            if response.status_code == 404 and cursor is None:
+                self.create_document(design, {
+                    "_id": design, "views": {view: {"map": map_function}},
+                })
+                response = self.http.get(url, params=params, timeout=120)
+            response.raise_for_status()
+            rows = response.json().get("rows", [])
+            page = [row for row in rows if row["key"] != cursor][:page_size]
+            for row in page:
+                if row.get("doc"):
+                    yield row["doc"]
+            if len(rows) < page_size + 1:
+                return
+            cursor = page[-1]["key"]
+
+    def retention_candidates(self, now, *, fresh=False):
+        """Read only due object pointers. The controller rechecks current metadata."""
+        return self.iter_view_range("_design/object_retention_v1", "due", [int(now.timestamp() * 1000), {}], """
+            function(doc) {
+                var r = doc.retention;
+                if ((doc.type !== 'raw_product' && doc.type !== 'derived_asset') ||
+                    !doc.object_store || !r || r.pin_reason || r.legal_hold || r.status === 'deleted') return;
+                var deadline = Date.parse(r.delete_after || '');
+                if (isFinite(deadline)) emit([deadline, doc._id], null);
+            }
+        """, fresh=fresh)
+
+    def archive_page(self, family: str, limit: int, cursor: list | None = None, *, since_ms: int | None = None
+                     ) -> tuple[list, list | None]:
         url = f"{self.database_url}/_design/archive_v1/_view/recent"
         params = {
             "include_docs": "true", "descending": "true", "limit": limit + (2 if cursor else 1),
             "update": "lazy",
             "startkey": json.dumps(cursor if cursor is not None else [family, {}]),
-            "endkey": json.dumps([family]),
+            "endkey": json.dumps([family] if since_ms is None else [family, since_ms]),
         }
         response = self.http.get(url, params=params, timeout=60)
         if response.status_code == 404:
@@ -254,6 +297,28 @@ class CouchDBClient:
         response.raise_for_status()
         return [row["doc"] for row in response.json().get("rows", [])]
 
+    def imagery_keys(self, sequence, start_ms, end_ms):
+        url = f"{self.database_url}/_design/imagery_v1/_view/by_sequence"
+        yield from self.iter_keys(url, [sequence, start_ms], [sequence, end_ms])
+
+    def document_ids(self, start, end):
+        return self.iter_keys(f"{self.database_url}/_all_docs", start, end)
+
+    def iter_keys(self, url, start, end):
+        cursor = None
+        while True:
+            response = self.http.get(url, params={"startkey": json.dumps(cursor or start),
+                                     "endkey": json.dumps(end), "inclusive_end": "false", "limit": 501,
+                                     **({"update": "lazy" if cursor is None else "false"} if isinstance(start, list) else {})},
+                                     timeout=60)
+            response.raise_for_status()
+            rows = response.json().get("rows", [])
+            keys = [row["key"] for row in rows if row["key"] != cursor][:500]
+            yield from keys
+            if len(rows) < 501:
+                return
+            cursor = keys[-1]
+
     def get_documents(self, ids: list[str]) -> dict[str, dict | None]:
         """Fetch a bounded set of exact IDs in one request."""
         if not ids:
@@ -271,14 +336,25 @@ class CouchDBClient:
 
     def patch_documents(self, patches: dict[str, dict], *, default_type: str) -> None:
         """Merge patches using current revisions and check every bulk-write result."""
-        pending = dict(patches)
-        for attempt in range(5):
+        self.update_documents({doc_id: lambda existing, d=doc_id, p=patch: {
+            **(existing or {"_id": d, "type": default_type, "doc_version": 1}), **p,
+        } for doc_id, patch in patches.items()})
+
+    def update_documents(self, edits: dict) -> None:
+        """Apply conditional edits in bulk, rechecking only conflicted revisions."""
+        pending = edits
+        for _ in range(5):
             current = self.get_documents(list(pending))
             documents = []
-            for doc_id, patch in pending.items():
-                document = dict(current.get(doc_id) or {"_id": doc_id, "type": default_type, "doc_version": 1})
-                document.update(patch)
-                documents.append(document)
+            for doc_id, edit in pending.items():
+                document = edit(current[doc_id])
+                if document is not None:
+                    replacement = {**document, "_id": doc_id}
+                    if current[doc_id] and current[doc_id].get("_rev"):
+                        replacement["_rev"] = current[doc_id]["_rev"]
+                    else:
+                        replacement.pop("_rev", None)
+                    documents.append(replacement)
             rows = self.write_documents(documents)
             conflicts = {}
             for row in rows:
@@ -287,7 +363,7 @@ class CouchDBClient:
             if not conflicts:
                 return
             pending = conflicts
-        raise RuntimeError("CouchDB checkpoints still conflict after five attempts")
+        raise RuntimeError("CouchDB bulk updates still conflict after five attempts")
 
     def write_documents(self, documents: list[dict]) -> list[dict]:
         """Write known revisions in one request and check individual outcomes."""

@@ -17,14 +17,16 @@ from .config import PlatformConfig
 from .couchdb import CouchDBClient
 from .decoding import InvalidProduct, decode_fields, decoder_for
 from .health import build_health_app
-from .file_state import FileState, file_signature
+from .file_state import SOURCE_CLEANUP_DIR, FileState, file_identity, file_signature
 from .migration_gate import wait_for_archive_import
 from .observability import RECONCILE_ID, run_observability
 from .queue import JobEnvelope, RabbitQueueClient, queue_name_for_role
-from .storage import ObjectVerificationError, RustFSClient, build_source_object_key, sha256_file
+from .storage import SMALL_OBJECT_LIMIT, ObjectVerificationError, RustFSClient, build_source_object_key, sha256_file
+from .timelapses import schedule_archive_timelapses
 
 logger = logging.getLogger(__name__)
 UTC = timezone.utc
+WATCHER_RECEIPT_LIMIT = 200_000
 
 
 @lru_cache(maxsize=1)
@@ -80,9 +82,7 @@ def is_decode_supported(source_family: str | None, key: str) -> bool:
     return decoder_for(source_family, key) is not None
 
 
-def source_file_matches_catalog(config: PlatformConfig, couch: CouchDBClient, path: Path, file_size: int) -> bool:
-    key = build_source_object_key(config.input_root, path)
-    existing = couch.get_document(f"raw:{key}")
+def source_file_matches_catalog(existing, path: Path, file_size: int) -> bool:
     if existing is None:
         return False
     fingerprint = existing.get("fingerprint")
@@ -132,9 +132,10 @@ def enqueue_scan_results(config: PlatformConfig) -> int:
     return count
 
 
-def iter_source_entries(root: Path):
+def iter_source_entries(root: Path, *, exclude_dirs: tuple[str, ...] = ()):
     """Stream regular files and cached stat metadata without following links."""
-    pending = [os.fspath(root)]
+    root_path = os.fspath(root)
+    pending = [root_path]
     while pending:
         directory = pending.pop()
         try:
@@ -142,7 +143,8 @@ def iter_source_entries(root: Path):
                 for entry in entries:
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            pending.append(entry.path)
+                            if entry.name != SOURCE_CLEANUP_DIR and (directory != root_path or entry.name not in exclude_dirs):
+                                pending.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
                             yield Path(entry.path), entry.stat(follow_symlinks=False)
                     except FileNotFoundError:
@@ -166,13 +168,34 @@ def open_file_state(config: PlatformConfig, *, session=None) -> FileState:
                      CouchDBClient(config.couchdb_url, "control", session=session), config.input_root, namespace)
 
 
-def scan_ingest_once(config, state, queue, couch):
+def scan_ingest_once(config, state, queue, *, settled=None):
     published = 0
     count = 0
-    for path, stat in state.iter_prefetched(iter_source_entries(config.input_root), entries=True):
-        count += 1
+    reused = 0
+    started = time.monotonic()
+    next_cache = {}
+
+    def needs_lookup():
+        nonlocal count, reused
+        for path, stat in iter_source_entries(config.input_root, exclude_dirs=config.ingest_exclude_dirs):
+            count += 1
+            cached = settled.get(path) if settled is not None else None
+            if cached and cached[1] > started and cached[0] == file_identity(stat):
+                if len(next_cache) < WATCHER_RECEIPT_LIMIT:
+                    next_cache[path] = cached
+                reused += 1
+            else:
+                yield path, stat
+
+    def remember(path, stat):
+        if settled is not None and len(next_cache) < WATCHER_RECEIPT_LIMIT:
+            # Stagger rechecks of receipts learned during the same full scan.
+            next_cache[path] = (file_identity(stat), started + 3000 + stat.st_ino % 1200)
+
+    for path, stat in state.iter_prefetched(needs_lookup(), entries=True):
         record = state.get(path, stat)
         if record and record[0] in {"indexed", "verified", "blob_verified"}:
+            remember(path, stat)
             continue
         if record is None:
             state.set(path, stat, "candidate")
@@ -180,8 +203,9 @@ def scan_ingest_once(config, state, queue, couch):
         # A queued item is retried after an hour if its durable catalog is still missing.
         if record[0] == "queued" and time.time() - record[1] < 3600:
             continue
-        if source_file_matches_catalog(config, couch, path, stat.st_size):
+        if source_file_matches_catalog(state.documents[state.document_id(path)], path, stat.st_size):
             state.set(path, stat, "indexed")
+            remember(path, stat)
             continue
         queue.publish("ingest-jobs", build_job("ingest-source-file", {
             "path": str(path), "source_family": source_family_for_path(path),
@@ -191,17 +215,27 @@ def scan_ingest_once(config, state, queue, couch):
         state.set(path, stat, "queued")
         published += 1
     state.flush()
-    logger.info("Ingest scan checked %s files; published %s jobs", count, published)
+    if settled is not None:
+        settled.clear()
+        settled.update(next_cache)
+    logger.info("Ingest scan checked %s files; published %s jobs; reused %s local receipts in %.2fs",
+                count, published, reused, time.monotonic() - started)
     return published
 
 
 def run_ingest_watch_loop(config: PlatformConfig) -> None:
+    import pika
+    import requests
+
     queue = RabbitQueueClient(config.rabbitmq_url)
     queue.declare_standard_queues()
-    couch = CouchDBClient(config.couchdb_url, "catalog")
-    with open_file_state(config) as state:
+    settled = {}
+    with requests.Session() as session, open_file_state(config, session=session) as state:
         while True:
-            scan_ingest_once(config, state, queue, couch)
+            try:
+                scan_ingest_once(config, state, queue, settled=settled)
+            except (requests.RequestException, pika.exceptions.AMQPError, OSError) as exc:
+                logger.warning("Ingest scan will retry after %s", type(exc).__name__)
             time.sleep(config.scan_interval_seconds)
 
 
@@ -324,18 +358,26 @@ def build_raw_document(path, key, before, file_sha256, object_meta, source_famil
     return document
 
 
-def process_upload_job(config: PlatformConfig, payload: dict[str, object]) -> None:
+def process_upload_job(config: PlatformConfig, payload: dict[str, object], *, couch=None, control=None, rustfs=None) -> None:
     path = Path(str(payload["path"]))
     if path.is_symlink():
         raise ValueError("Symbolic links are not ingest sources")
     path.resolve().relative_to(config.input_root.resolve())
     before = path.stat(follow_symlinks=False)
-    rustfs = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
-    couch = CouchDBClient(config.couchdb_url, "catalog")
+    rustfs = rustfs or RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
+    couch = couch or CouchDBClient(config.couchdb_url, "catalog")
     key = build_source_object_key(config.input_root, path)
     doc_id = f"raw:{key}"
     file_size = before.st_size
-    file_sha256 = sha256_file(path)
+    data = None
+    if file_size <= SMALL_OBJECT_LIMIT:
+        with path.open("rb") as source:
+            data = source.read(SMALL_OBJECT_LIMIT + 1)
+        if len(data) != file_size:
+            raise RuntimeError(f"Source changed during read: {path}")
+        file_sha256 = hashlib.sha256(data).hexdigest()
+    else:
+        file_sha256 = sha256_file(path)
     if file_signature(before) != file_signature(path.stat(follow_symlinks=False)):
         raise RuntimeError(f"Source changed during hashing: {path}")
     existing = couch.get_document(doc_id)
@@ -354,8 +396,13 @@ def process_upload_job(config: PlatformConfig, payload: dict[str, object]) -> No
                 return
     source_family = str(payload.get("source_family") or source_family_for_path(path))
     profile_id = retention_for_source_family(source_family, datetime.now(UTC))["profile"]
-    profile = CouchDBClient(config.couchdb_url, "control").get_document(f"retention-profile:{profile_id}")
-    object_meta = rustfs.put_object(config.source_bucket, key, path, checksum=file_sha256)
+    control = control or CouchDBClient(config.couchdb_url, "control")
+    profile = control.get_document(f"retention-profile:{profile_id}")
+    if data is None:
+        object_meta = rustfs.put_object(config.source_bucket, key, path, checksum=file_sha256)
+    else:
+        rustfs.ensure_bucket(config.source_bucket)
+        object_meta = rustfs.put_small_object(config.source_bucket, key, data, file_sha256)
     after = path.stat(follow_symlinks=False)
     if file_signature(before) != file_signature(after):
         raise RuntimeError(f"Source changed during upload: {path}")
@@ -468,6 +515,7 @@ def process_materialize_job(config: PlatformConfig, payload: dict[str, object], 
     source_time = decoded.get("source_time") or decoded.get("created_at") or ""
     minimum = datetime.min.replace(tzinfo=UTC)
     time_key = parse_iso_datetime(source_time) or minimum
+    edits = {}
     for station_code in station_codes:
         station_doc_id = f"station:{station_code}:v1"
         location = airport_index().get(station_code)
@@ -492,7 +540,7 @@ def process_materialize_job(config: PlatformConfig, payload: dict[str, object], 
             document["location"] = {"name": location.name, "latitude": location.latitude,
                                     "longitude": location.longitude}
 
-        def update(existing):
+        def update(existing, document=document):
             if existing:
                 last_time = parse_iso_datetime(existing.get("source_time")) or minimum
                 last_raw = (existing.get("latest_products") or [""])[0] or ""
@@ -500,10 +548,11 @@ def process_materialize_job(config: PlatformConfig, payload: dict[str, object], 
                     return None
                 if existing.get("source_docs") == [decoded_id] and existing.get("location") == document.get("location"):
                     return None
-                document["created_at"] = existing.get("created_at", document["created_at"])
+                return {**document, "created_at": existing.get("created_at", document["created_at"])}
             return document
 
-        projections.update_document(station_doc_id, update)
+        edits[station_doc_id] = update
+    projections.update_documents(edits)
     catalog.update_document(decoded_id, lambda current: {**current, "projection_status": "complete"}
                             if current and current.get("projection_status") != "complete" else None)
 
@@ -556,16 +605,10 @@ def write_retention_event(
     )
 
 
-def process_retention_scan(config: PlatformConfig, payload: dict[str, object] | None = None) -> int:
-    seed_retention_profiles(config)
-    if not config.retention_enabled:
-        return 0
-    catalog = CouchDBClient(config.couchdb_url, "catalog")
-    rustfs = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
-    now = datetime.now(UTC)
-    processed = 0
-    for document in catalog.iter_documents():
-        doc_id = str(document.get("_id") or "")
+def due_object_retention(config, catalog, now, *, fresh=False):
+    asset_buckets = {config.dashboard_bucket, config.timelapse_bucket, config.alerts_bucket, config.analysis_bucket}
+    grace = timedelta(seconds=config.retention_grace_seconds)
+    for document in catalog.retention_candidates(now, fresh=fresh):
         if document.get("type") not in {"raw_product", "derived_asset"}:
             continue
         retention = dict(document.get("retention") or {})
@@ -576,29 +619,45 @@ def process_retention_scan(config: PlatformConfig, payload: dict[str, object] | 
             continue
 
         object_store = document.get("object_store") or {}
-        bucket = str(object_store.get("bucket") or "")
-        key = str(object_store.get("key") or "")
-        if not bucket or not key:
+        allowed = {config.source_bucket} if document["type"] == "raw_product" else asset_buckets
+        if object_store.get("bucket") not in allowed or not object_store.get("key"):
             continue
 
         status = str(retention.get("status") or "active")
         pending_at = parse_iso_datetime(retention.get("pending_delete_at"))
         if status == "deleted":
             continue
+        action = "mark_pending"
+        if status == "pending_delete" and pending_at is not None:
+            action = "waiting_for_grace" if now - pending_at < grace else "delete"
+        yield document, action
+
+
+def process_retention_scan(config: PlatformConfig, payload: dict[str, object] | None = None) -> int:
+    if not config.retention_enabled:
+        return 0
+    seed_retention_profiles(config)
+    catalog = CouchDBClient(config.couchdb_url, "catalog")
+    rustfs = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
+    processed = 0
+    for document, action in due_object_retention(config, catalog, datetime.now(UTC)):
+        if action == "waiting_for_grace":
+            continue
+        doc_id = document["_id"]
+        retention = document["retention"]
+        object_store = document["object_store"]
+        bucket, key = object_store["bucket"], object_store["key"]
 
         def transition(current, **fields):
             if not current or (current.get("retention") != retention or current.get("object_store") != object_store):
                 return None
             return {**current, "retention": {**retention, **fields}, "updated_at": utc_now_iso()}
 
-        if status != "pending_delete" or pending_at is None:
+        if action == "mark_pending":
             if catalog.update_document(doc_id, lambda current: transition(
                     current, status="pending_delete", pending_delete_at=utc_now_iso())):
                 write_retention_event(config, doc_id, "mark-pending-delete", "pending")
                 processed += 1
-            continue
-
-        if pending_at is not None and now - pending_at < timedelta(seconds=config.retention_grace_seconds):
             continue
 
         if transition(catalog.get_document(doc_id)) is None:
@@ -608,8 +667,8 @@ def process_retention_scan(config: PlatformConfig, payload: dict[str, object] | 
             head = rustfs.head_object_or_none(bucket, key)
             if head:
                 fingerprint = document.get("fingerprint", {}).get("sha256") or object_store.get("sha256")
-                if fingerprint and head.get("Metadata", {}).get("sha256") != fingerprint:
-                    logger.warning("Retained %s because its stored checksum changed", doc_id)
+                if not fingerprint or head.get("Metadata", {}).get("sha256") != fingerprint:
+                    logger.warning("Retained %s because its stored checksum could not be confirmed", doc_id)
                     continue
                 etag = head.get("ETag")
                 if not etag:
@@ -760,10 +819,9 @@ def reconcile_derivative(config, catalog, storage, document) -> int:
     return 1
 
 
-def reconcile_object(config, catalog, storage, item) -> int:
+def reconcile_object(config, catalog, storage, item, existing) -> int:
     key = item["Key"]
     doc_id = f"raw:{key}"
-    existing = catalog.get_document(doc_id)
     if existing and existing.get("type") != "ingest_candidate":
         return 0
     path = config.input_root / key
@@ -800,6 +858,8 @@ def reconcile_object(config, catalog, storage, item) -> int:
 
 
 def process_reconcile_scan(config: PlatformConfig, payload: dict | None = None) -> int:
+    from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError
+
     catalog = CouchDBClient(config.couchdb_url, "catalog")
     storage = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
     budget = max(1, int((payload or {}).get("limit", config.reconcile_batch_size)))
@@ -822,9 +882,27 @@ def process_reconcile_scan(config: PlatformConfig, payload: dict | None = None) 
             state.set_cursor("catalog", "")
         # S3 StartAfter is a key cursor, avoiding an unbounded list of object keys.
         cursor = state.cursor("objects")
-        items, more = storage.list_object_page(config.source_bucket, cursor, min(budget, 500))
+        listing_retry = state.cursor("objects_listing_retry") or {}
+        items, more = [], True
+        listing_deferred = payload is None and listing_retry.get("after", 0) > time.time()
+        if not listing_deferred:
+            try:
+                items, more = storage.list_object_page(config.source_bucket, cursor, min(budget, 500))
+            except (ClientError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError) as exc:
+                if (isinstance(exc, ClientError)
+                        and exc.response.get("Error", {}).get("Code") not in {"ServiceUnavailable", "SlowDown"}
+                        and exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") not in {429, 503}):
+                    raise
+                listing_deferred = True
+                delay = min(3600, 2 * listing_retry.get("delay", 150))
+                state.set_cursor("objects_listing_retry", {"delay": delay, "after": time.time() + delay})
+                logger.warning("RustFS listing deferred for %s seconds; keeping catalog progress and object cursor", delay)
+            else:
+                if listing_retry:
+                    state.set_cursor("objects_listing_retry", {})
+        existing = catalog.get_documents([f"raw:{item['Key']}" for item in items]) if items else {}
         for item in items:
-            repaired += reconcile_object(config, catalog, storage, item)
+            repaired += reconcile_object(config, catalog, storage, item, existing[f"raw:{item['Key']}"])
             state.set_cursor("objects", item["Key"])
         if not more:
             state.set_cursor("objects", "")
@@ -832,9 +910,10 @@ def process_reconcile_scan(config: PlatformConfig, payload: dict | None = None) 
     CouchDBClient(config.couchdb_url, "operations").upsert_document(RECONCILE_ID, {
         "_id": RECONCILE_ID, "type": "reconciliation_health", "doc_version": 1, "updated_at": utc_now_iso(),
         "catalog_checked": visited, "objects_checked": len(items), "repairs": repaired,
+        "object_listing_deferred": listing_deferred,
         "integrity_checked": checked, "integrity_failures": failures, "last_integrity_failure": last_failure,
     })
-    logger.info("Reconciled at most %s catalog records and %s objects; repairs=%s", budget, min(budget, 500), repaired)
+    logger.info("Reconciled %s catalog records and %s objects; repairs=%s", visited, len(items), repaired)
     return repaired
 
 
@@ -960,6 +1039,19 @@ def route_legacy_derivative(config, payload):
         queue.close()
 
 
+def run_timelapse_scheduler(config):
+    operations = CouchDBClient(config.couchdb_url, "operations")
+    while True:
+        queue = RabbitQueueClient(config.rabbitmq_url)
+        try:
+            schedule_archive_timelapses(operations, queue, build_job, datetime.now(UTC))
+        except Exception:
+            logger.exception("Could not schedule archive timelapses")
+        finally:
+            queue.close()
+        time.sleep(600)
+
+
 def run_service(config: PlatformConfig) -> None:
     if config.role == "observability-agent":
         run_observability(config)
@@ -968,6 +1060,8 @@ def run_service(config: PlatformConfig) -> None:
         wait_for_archive_import(config)
         start_health_server(config)
     logger.info("Starting role=%s service=%s", config.role, config.service_name)
+    if config.role == "timelapse-worker" and config.schedule_timelapses:
+        threading.Thread(target=run_timelapse_scheduler, args=(config,), name="timelapse-scheduler", daemon=True).start()
     if config.role == "ingest-watcher":
         run_ingest_watch_loop(config)
     elif config.role == "bootstrap":
@@ -1001,12 +1095,28 @@ def run_service(config: PlatformConfig) -> None:
     elif config.role == "metadata-retention-controller":
         run_periodic_controller(config, process_metadata_retention_scan)
     else:
+        import requests
+
         project = config.role.removesuffix("-worker")
-        if project in {"alerts", "timelapse", "analysis"} and project != config.role:
-            run_consumer(config, lambda payload: derivatives.run_derivative(config, project, payload))
-            return
-        handler = {"ingest-uploader": process_upload_job, "decoder-worker": process_decode_job,
-                   "materializer-worker": process_materialize_job}.get(config.role)
-        if handler is None:
-            raise ValueError(f"Unsupported service role: {config.role}")
-        run_consumer(config, lambda payload: handler(config, payload))
+        with requests.Session() as session:
+            catalog = CouchDBClient(config.couchdb_url, "catalog", session=session)
+            storage = RustFSClient(config.rustfs_endpoint, config.rustfs_access_key, config.rustfs_secret_key)
+            if project in {"alerts", "analysis", "timelapse"} and project != config.role:
+                operations = CouchDBClient(config.couchdb_url, "operations", session=session)
+                run_consumer(config, lambda payload: derivatives.run_derivative(
+                    config, project, payload, catalog=catalog, storage=storage, operations=operations,
+                ))
+            elif config.role == "ingest-uploader":
+                control = CouchDBClient(config.couchdb_url, "control", session=session)
+                run_consumer(config, lambda payload: process_upload_job(
+                    config, payload, couch=catalog, control=control, rustfs=storage,
+                ))
+            elif config.role == "decoder-worker":
+                run_consumer(config, lambda payload: process_decode_job(config, payload, couch=catalog, rustfs=storage))
+            elif config.role == "materializer-worker":
+                projections = CouchDBClient(config.couchdb_url, "projections", session=session)
+                run_consumer(config, lambda payload: process_materialize_job(
+                    config, payload, catalog=catalog, projections=projections,
+                ))
+            else:
+                raise ValueError(f"Unsupported service role: {config.role}")
